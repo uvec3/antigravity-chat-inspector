@@ -2,7 +2,7 @@
   "name": "chat-inspector",
   "displayName": "Chat Inspector",
   "version": "1.0.0",
-  "description": "Live side-pane inspector for the active conversation: cached vs. new tokens, context growth & compaction checkpoints, under-the-hood step timeline, tool calls & errors, and subagent rollups.",
+  "description": "Live side-pane inspector for the active conversation: cached vs. new tokens, exact per-model USD cost estimates persisted across sessions, zoomable context growth & compaction charts, undo/rewind tracking, tool errors, subagent rollups, and a bundled chat-inspector-rates skill for auto-refreshing official model prices.",
   "author": "uvec3",
   "homepage": "https://github.com/uvec3/antigravity-chat-inspector",
   "repository": "https://github.com/uvec3/antigravity-chat-inspector",
@@ -10,6 +10,6 @@
   "suggestedPrompts": [
     "Open the Chat Inspector side pane for this conversation",
     "Summarize cached vs. new token usage and compactions in this chat",
-    "Check which tools failed or used the most calls in this session"
+    "Update Chat Inspector model USD rates using /chat-inspector-rates"
   ]
 }

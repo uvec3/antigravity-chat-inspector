@@ -567,7 +567,7 @@ function buildStepPreview(type, step, toolCallsSummary, pairedToolName, pairedTo
 /**
  * Summarizes a subagent descriptor combined with its parsed transcript (if present).
  */
-export function summarizeSubagent(descriptor, parsed) {
+export function summarizeSubagent(descriptor, parsed, meta = {}) {
   const convId = typeof descriptor?.conversationId === 'string' ? descriptor.conversationId : '';
   const desc = descriptor?.subagentDescriptor && typeof descriptor.subagentDescriptor === 'object'
     ? descriptor.subagentDescriptor
@@ -575,6 +575,7 @@ export function summarizeSubagent(descriptor, parsed) {
   const rawState = typeof descriptor?.state === 'string' ? descriptor.state : '';
   const state = rawState.replace(/^SUBAGENT_STATE_/i, '').toLowerCase() || 'unknown';
   const s = parsed?.summary || null;
+  const sAll = parsed?.summaryAll || s;
 
   return {
     conversationId: convId,
@@ -582,9 +583,14 @@ export function summarizeSubagent(descriptor, parsed) {
     role: typeof desc.role === 'string' ? desc.role : '',
     state,
     spawnStepIndex: Number.isInteger(descriptor?.spawnStepIndex) ? descriptor.spawnStepIndex : null,
+    depth: Number.isInteger(meta.depth) && meta.depth >= 1 ? meta.depth : 1,
+    parentConversationId: typeof meta.parentConversationId === 'string' ? meta.parentConversationId : null,
+    parentLabel: typeof meta.parentLabel === 'string' ? meta.parentLabel : '',
+    childCount: Number.isInteger(meta.childCount) && meta.childCount >= 0 ? meta.childCount : 0,
     hasTranscript: Boolean(s),
     model: s?.latestModel || '',
     modelsUsed: s?.modelsUsed || [],
+    modelsUsedAll: sAll?.modelsUsed || [],
     currentContext: s?.currentContext || 0,
     peakContext: s?.peakContext || 0,
     totalNewInput: s?.totalNewInput || 0,
@@ -596,6 +602,14 @@ export function summarizeSubagent(descriptor, parsed) {
     toolCallCount: s?.toolCallCount || 0,
     compactionCount: s?.compactionCount || 0,
     errorCount: s?.errorCount || 0,
+    totalNewInputAll: sAll?.totalNewInput || 0,
+    totalCacheReadAll: sAll?.totalCacheRead || 0,
+    totalOutputAll: sAll?.totalOutput || 0,
+    totalStepsAll: sAll?.totalSteps || 0,
+    toolCallCountAll: sAll?.toolCallCount || 0,
+    compactionCountAll: sAll?.compactionCount || 0,
+    errorCountAll: sAll?.errorCount || 0,
+    undoneSteps: s?.undoneSteps || 0,
     lastTimestamp: s?.lastTimestamp || '',
   };
 }

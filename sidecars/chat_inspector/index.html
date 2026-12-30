@@ -74,7 +74,10 @@
             </div>
             <div class="kpi-card">
               <div class="kpi-label">Cumulative Tokens</div>
-              <div id="kpi-total" class="kpi-value">—</div>
+              <div class="kpi-value-row">
+                <div id="kpi-total" class="kpi-value">—</div>
+                <span id="kpi-total-usd" class="kpi-usd-pill hidden"></span>
+              </div>
               <div id="kpi-token-bar" class="stacked-bar" aria-hidden="true"></div>
               <div id="kpi-total-sub" class="kpi-sub"></div>
             </div>
@@ -136,7 +139,6 @@
             <div id="chart-wrap" class="chart-wrap">
               <div id="chart-empty" class="muted-note hidden">No model steps recorded yet.</div>
               <svg id="context-chart" class="context-chart" role="img" aria-label="Context size per model step"></svg>
-              <div id="chart-tooltip" class="chart-tooltip hidden"></div>
             </div>
             <div id="minimap-wrap" class="minimap-wrap hidden" aria-label="Chart timeline overview scrubber">
               <svg id="minimap-chart" class="minimap-chart"></svg>
@@ -197,6 +199,7 @@
     </main>
   </div>
 
+  <div id="chart-tooltip" class="chart-tooltip hidden"></div>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -1,10 +1,10 @@
 /**
- * Chat Inspector sidecar backend (read-only).
+ * Chat Inspector sidecar backend.
  *
- * Reads the currently open conversation's `.system_generated/logs/transcript.jsonl`
- * and `.system_generated/subagents/*.json` (plus each subagent's transcript),
- * caches parsed snapshots by (mtime, size, ino), and serves live telemetry to
- * the Antigravity auxiliary pane.
+ * Strictly read-only toward `.system_generated/logs/transcript.jsonl`,
+ * `transcript_full.jsonl`, and `.system_generated/subagents/*.json` (enforced
+ * via `brain/` realpath containment). Persists only the user's USD rate card
+ * (`rates.json`) inside the sidecar's own dedicated data directory.
  */
 
 import { createHash } from 'node:crypto';
@@ -14,6 +14,7 @@ import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from
 import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { parseTranscript, summarizeSubagent } from './parser.mjs';
+import { getRatesStatKey, readRatesFile, resolveRatesPath, writeRatesFile } from './rates.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const STATIC_FILES = {
@@ -142,7 +143,7 @@ function locateConversation(convId) {
 // ---------------------------------------------------------------------------
 
 const transcriptCache = new Map(); // path -> { key, parsed }
-const MAX_CACHE_ENTRIES = 64;
+const MAX_CACHE_ENTRIES = 128;
 
 const fullStepIndexCache = new Map(); // path -> { key, byLine: Map<number, string>, byStep: Map<number, string> }
 const MAX_FULL_INDEX_ENTRIES = 4;
@@ -352,6 +353,57 @@ function readSubagentDescriptors(appData, convId) {
   return { keyParts, descriptors };
 }
 
+function collectSubagentTree(appData, rootConvId, maxDepth = 6, maxNodes = 64) {
+  const visited = new Set([rootConvId]);
+  const etagKeys = [];
+  const nodes = [];
+
+  const walk = (parentConvId, parentLabel, depth) => {
+    if (depth > maxDepth || nodes.length >= maxNodes) return 0;
+    const { keyParts, descriptors } = readSubagentDescriptors(appData, parentConvId);
+    for (const k of keyParts) {
+      etagKeys.push(`subdesc:${parentConvId}:${k}`);
+    }
+
+    const sorted = [...descriptors].sort((a, b) => {
+      const diff = (a.spawnStepIndex ?? 0) - (b.spawnStepIndex ?? 0);
+      return diff !== 0 ? diff : String(a.conversationId).localeCompare(String(b.conversationId));
+    });
+
+    let added = 0;
+    for (const d of sorted) {
+      if (nodes.length >= maxNodes) break;
+      if (visited.has(d.conversationId)) continue;
+      visited.add(d.conversationId);
+
+      const tPath = brainPath(appData, d.conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+      const sk = tPath && withinBrain(appData, tPath, true) ? statKey(tPath) : 'missing';
+      etagKeys.push(`sub:${d.conversationId}:${sk || 'missing'}`);
+
+      const desc = d?.subagentDescriptor && typeof d.subagentDescriptor === 'object' ? d.subagentDescriptor : {};
+      const label = (typeof desc.role === 'string' && desc.role.trim())
+        || (typeof desc.typeName === 'string' && desc.typeName.trim())
+        || d.conversationId.slice(0, 8);
+
+      const node = {
+        descriptor: d,
+        path: tPath,
+        depth,
+        parentConversationId: parentConvId,
+        parentLabel,
+        childCount: 0,
+      };
+      nodes.push(node);
+      added++;
+      node.childCount = walk(d.conversationId, label, depth + 1);
+    }
+    return added;
+  };
+
+  walk(rootConvId, '', 1);
+  return { etagKeys, nodes };
+}
+
 export function buildInspectSnapshot(convId, clientEtag = '') {
   if (!convId || !isValidConversationId(convId)) {
     return { conversationId: convId || '', exists: false, reason: 'no_conversation' };
@@ -367,21 +419,13 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
     return { conversationId: convId, exists: false, reason: 'no_transcript' };
   }
 
-  const { keyParts: subDescKeys, descriptors } = readSubagentDescriptors(loc.appData, loc.convId);
-  const subTranscriptPaths = descriptors.map((d) => ({
-    descriptor: d,
-    path: brainPath(loc.appData, d.conversationId, '.system_generated', 'logs', 'transcript.jsonl'),
-  }));
+  const tree = collectSubagentTree(loc.appData, loc.convId);
+  const etagInputs = [`main:${mainStat}`, ...tree.etagKeys];
 
-  const etagInputs = [`main:${mainStat}`, ...subDescKeys];
-  for (const item of subTranscriptPaths) {
-    const sk = item.path && withinBrain(loc.appData, item.path, true) ? statKey(item.path) : 'missing';
-    etagInputs.push(`sub:${item.descriptor.conversationId}:${sk || 'missing'}`);
-  }
-
+  const ratesKey = getRatesStatKey();
   const etag = createHash('sha1').update(etagInputs.join('|')).digest('hex').slice(0, 16);
   if (clientEtag && clientEtag === etag) {
-    return { conversationId: convId, exists: true, etag, unchanged: true };
+    return { conversationId: convId, exists: true, etag, ratesKey, unchanged: true };
   }
 
   const { parsed: mainParsed } = readParsedTranscript(loc.appData, loc.transcriptPath);
@@ -389,14 +433,19 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
     return { conversationId: convId, exists: false, reason: 'read_error' };
   }
 
-  const subagents = subTranscriptPaths.map(({ descriptor, path }) => {
-    const subParsed = path ? readParsedTranscript(loc.appData, path).parsed : null;
-    return summarizeSubagent(descriptor, subParsed);
+  // Preserve DFS pre-order so nested children stay directly beneath their parent.
+  const subagents = tree.nodes.map((node) => {
+    const subParsed = node.path ? readParsedTranscript(loc.appData, node.path).parsed : null;
+    return summarizeSubagent(node.descriptor, subParsed, {
+      depth: node.depth,
+      parentConversationId: node.parentConversationId,
+      parentLabel: node.parentLabel,
+      childCount: node.childCount,
+    });
   });
-  subagents.sort((a, b) => (a.spawnStepIndex ?? 0) - (b.spawnStepIndex ?? 0));
 
-  // Combined totals (main + subagents)
-  const buildCombined = (mainSum) => {
+  // Combined totals (main + recursive subagents)
+  const buildCombined = (mainSum, includeUndone = false) => {
     let combinedNew = mainSum.totalNewInput;
     let combinedCache = mainSum.totalCacheRead;
     let combinedOut = mainSum.totalOutput;
@@ -406,14 +455,16 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
     let combinedCompactions = mainSum.compactionCount;
 
     for (const sub of subagents) {
-      combinedNew += sub.totalNewInput;
-      combinedCache += sub.totalCacheRead;
-      combinedOut += sub.totalOutput;
-      combinedSteps += sub.totalSteps;
-      combinedTools += sub.toolCallCount;
-      combinedErrors += sub.errorCount;
-      combinedCompactions += sub.compactionCount;
+      combinedNew += includeUndone ? sub.totalNewInputAll : sub.totalNewInput;
+      combinedCache += includeUndone ? sub.totalCacheReadAll : sub.totalCacheRead;
+      combinedOut += includeUndone ? sub.totalOutputAll : sub.totalOutput;
+      combinedSteps += includeUndone ? sub.totalStepsAll : sub.totalSteps;
+      combinedTools += includeUndone ? sub.toolCallCountAll : sub.toolCallCount;
+      combinedErrors += includeUndone ? sub.errorCountAll : sub.errorCount;
+      combinedCompactions += includeUndone ? sub.compactionCountAll : sub.compactionCount;
     }
+    const directSubagentCount = subagents.filter((s) => (s.depth || 1) === 1).length;
+    const nestedSubagentCount = subagents.length - directSubagentCount;
     const combinedIn = combinedNew + combinedCache;
     return {
       totalNewInput: combinedNew,
@@ -426,6 +477,8 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
       errorCount: combinedErrors,
       compactionCount: combinedCompactions,
       subagentCount: subagents.length,
+      directSubagentCount,
+      nestedSubagentCount,
     };
   };
 
@@ -433,12 +486,13 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
     conversationId: convId,
     exists: true,
     etag,
+    ratesKey,
     unchanged: false,
     updatedAt: new Date().toISOString(),
     summary: mainParsed.summary,
     summaryAll: mainParsed.summaryAll,
-    combinedTotals: buildCombined(mainParsed.summary),
-    combinedTotalsAll: buildCombined(mainParsed.summaryAll),
+    combinedTotals: buildCombined(mainParsed.summary, false),
+    combinedTotalsAll: buildCombined(mainParsed.summaryAll, true),
     chart: mainParsed.chart,
     compactions: mainParsed.compactions,
     rewinds: mainParsed.rewinds,
@@ -456,9 +510,29 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
 // Start SidecarApp server when run as entrypoint
 // ---------------------------------------------------------------------------
 
+export const REFRESH_COOLDOWN_MS = 15_000;
+
+export function buildRefreshRatesPrompt() {
+  const skillPath = resolvePath(__dirname, '..', '..', 'skills', 'chat-inspector-rates', 'SKILL.md');
+  return [
+    `Read and follow the \`chat-inspector-rates\` skill at \`${skillPath}\` end-to-end.`,
+    '',
+    'You are already running inside a fresh isolated Flash conversation launched by Chat Inspector\'s "Refresh prices" button — execute Steps 1–4 directly inline without spawning another subagent.',
+    '',
+    'Task:',
+    '- Discover all model families across active & recent Antigravity conversations plus any existing entries in `rates.json`.',
+    '- Search official vendor pricing pages only for standard on-demand paid API rates (`<= 200k` context) in USD per 1M tokens (`cache`, `new`, `out`).',
+    '- Apply verified rates atomically via `scripts/rates_cli.mjs apply` (never overwrite an existing valid rate on failure).',
+    '- Finish with a concise 1–2 sentence status summary (listing details ONLY for models that were missing or unreliable).',
+  ].join('\n');
+}
+
 function startServer() {
   const app = new SidecarApp();
   console.log(`[chat_inspector] app data dirs: ${resolveAppDataDirs().join(', ')}`);
+  console.log(`[chat_inspector] rates path: ${resolveRatesPath()}`);
+
+  let lastRefreshMs = 0;
 
   for (const [route, [file, contentType]] of Object.entries(STATIC_FILES)) {
     const fullPath = join(__dirname, file);
@@ -488,6 +562,39 @@ function startServer() {
       : null;
     return buildFullStep(convId, stepIndex, lineIndex);
   }, 'GET');
+
+  app.api('/api/rates', () => readRatesFile(), 'GET');
+
+  app.api('/api/rates', (data) => {
+    const payload = data && typeof data === 'object' && data.rates && typeof data.rates === 'object'
+      ? data.rates
+      : data;
+    return writeRatesFile(payload);
+  }, 'POST');
+
+  app.api('/api/rates/refresh', () => {
+    if (Date.now() - lastRefreshMs < REFRESH_COOLDOWN_MS) {
+      return {
+        ok: false,
+        reason: 'cooldown',
+        error: 'A price refresh was just started. Please wait a few seconds.',
+      };
+    }
+    lastRefreshMs = Date.now();
+    try {
+      const result = app.startConversation(buildRefreshRatesPrompt(), { model: 'flash' });
+      const convId =
+        (typeof result?.conversationId === 'string' && result.conversationId) ||
+        (typeof result?.conversation_id === 'string' && result.conversation_id) ||
+        (typeof result?.response?.conversationId === 'string' && result.response.conversationId) ||
+        (typeof result?.response?.conversation_id === 'string' && result.response.conversation_id) ||
+        '';
+      return { ok: true, conversationId: convId, startedAt: new Date().toISOString() };
+    } catch (err) {
+      lastRefreshMs = 0;
+      return { ok: false, error: err?.message || 'Failed to start refresh conversation' };
+    }
+  }, 'POST');
 
   app.run();
 }

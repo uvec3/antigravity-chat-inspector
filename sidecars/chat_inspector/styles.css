@@ -429,6 +429,28 @@ html, body {
   line-height: 1.2;
 }
 
+.kpi-value-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.kpi-usd-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--ci-cache-soft);
+  color: var(--ci-cache);
+  font-family: var(--ci-font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
 .kpi-value.good { color: var(--ci-cache); }
 .kpi-value.warn { color: var(--ci-out); }
 
@@ -645,10 +667,47 @@ html, body {
   gap: 6px;
 }
 
+.rates-panel-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .rates-panel-title {
   font-size: 11px;
   font-weight: 600;
   color: var(--ci-fg);
+}
+
+.rates-sync-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.rates-sync-badge.saved {
+  background: var(--ci-cache-soft);
+  color: var(--ci-cache);
+}
+
+.rates-sync-badge.saving {
+  background: var(--ci-new-soft);
+  color: var(--ci-new);
+}
+
+.rates-sync-badge.muted {
+  background: var(--ci-code-bg);
+  color: var(--ci-fg-muted);
+}
+
+.rates-sync-badge.error {
+  background: var(--ci-err-soft);
+  color: var(--ci-err);
 }
 
 .rates-hint {
@@ -674,6 +733,13 @@ html, body {
   text-align: right;
 }
 
+.rate-model-cell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
 .rate-model-label {
   font-family: var(--ci-font-mono);
   font-size: 10.5px;
@@ -681,6 +747,55 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.rate-freshness {
+  font-size: 9.5px;
+  color: var(--ci-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.2;
+}
+
+.rate-freshness:empty {
+  display: none;
+}
+
+.rates-panel-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.rates-skill-tip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--ci-line);
+  font-size: 10.5px;
+  color: var(--ci-fg-muted);
+  line-height: 1.4;
+}
+
+.rates-skill-tip.success {
+  color: var(--ci-cache);
+}
+
+.rates-skill-tip.error {
+  color: var(--ci-err);
+}
+
+.rates-skill-tip code {
+  font-family: var(--ci-font-mono);
+  font-size: 10px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--ci-code-bg);
+  color: var(--ci-fg-2);
 }
 
 .rate-input {
@@ -902,18 +1017,18 @@ html, body {
 }
 
 .chart-tooltip {
-  position: absolute;
+  position: fixed;
   pointer-events: none;
-  z-index: 15;
+  z-index: 100;
   background: var(--ci-surface);
   color: var(--ci-fg);
   border: 1px solid var(--ci-line);
   border-radius: 7px;
   padding: 7px 9px;
   font-size: 11px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
   min-width: 180px;
-  max-width: 260px;
+  max-width: 290px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -927,6 +1042,21 @@ html, body {
   color: var(--ci-fg-muted);
   font-family: var(--ci-font-mono);
   margin-bottom: 4px;
+}
+
+.tt-preview {
+  font-size: 11px;
+  color: var(--ci-fg-2);
+  line-height: 1.35;
+  margin: 4px 0 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--ci-code-bg);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
 }
 
 .tt-row {
@@ -1105,6 +1235,27 @@ details[open] > .section-summary::before {
   font-variant-numeric: tabular-nums;
 }
 
+.rollup-stats {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pill-usd {
+  font-family: var(--ci-font-mono);
+  background: var(--ci-cache-soft);
+  color: var(--ci-cache);
+  font-weight: 600;
+}
+
+.pill-nested {
+  font-family: var(--ci-font-mono);
+  background: var(--ci-code-bg);
+  color: var(--ci-fg-muted);
+  font-size: 10px;
+}
+
 .subagent-card {
   display: flex;
   align-items: flex-start;
@@ -1114,6 +1265,10 @@ details[open] > .section-summary::before {
   border-radius: 7px;
   padding: 8px 9px;
   background: var(--ci-bg);
+}
+
+.subagent-card.nested {
+  border-left: 2px solid var(--ci-primary);
 }
 
 .subagent-info {
