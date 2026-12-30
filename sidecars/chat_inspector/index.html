@@ -16,9 +16,14 @@
           <h1 class="title">Chat Inspector</h1>
           <span id="conv-badge" class="pill pill-mono" title="Conversation ID"></span>
         </div>
-        <button id="btn-refresh" class="icon-btn" type="button" title="Refresh now" aria-label="Refresh">
-          ↻
-        </button>
+        <div class="header-actions">
+          <button id="btn-toggle-undone" class="mini-btn undo-toggle-btn hidden" type="button" aria-pressed="false" title="Show steps removed by Undo to this point">
+            Show undone
+          </button>
+          <button id="btn-refresh" class="icon-btn" type="button" title="Refresh now" aria-label="Refresh">
+            ↻
+          </button>
+        </div>
       </div>
       <div id="header-meta" class="header-meta"></div>
       <nav id="tab-bar" class="tab-bar hidden" role="tablist" aria-label="Inspector sections">
@@ -50,6 +55,9 @@
       </section>
 
       <div id="dashboard" class="dashboard hidden">
+        <!-- Shared Per-Model Filter Bar (shown when 2+ models are present) -->
+        <div id="model-filter-bar" class="model-filter-bar hidden" role="group" aria-label="Filter by model"></div>
+
         <!-- Tab Panel: Overview -->
         <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview" data-panel="overview">
           <!-- KPI Summary Grid -->

@@ -144,7 +144,7 @@ function locateConversation(convId) {
 const transcriptCache = new Map(); // path -> { key, parsed }
 const MAX_CACHE_ENTRIES = 64;
 
-const fullStepIndexCache = new Map(); // path -> { key, byStep: Map<number, string> }
+const fullStepIndexCache = new Map(); // path -> { key, byLine: Map<number, string>, byStep: Map<number, string> }
 const MAX_FULL_INDEX_ENTRIES = 4;
 const MAX_FULL_INDEX_BYTES = 25 * 1024 * 1024;
 const MAX_FULL_FIELD_CHARS = 500_000;
@@ -166,7 +166,7 @@ function readFullStepIndex(appData, filePath) {
   if (hit && hit.key === key) {
     fullStepIndexCache.delete(filePath);
     fullStepIndexCache.set(filePath, hit);
-    return hit.byStep;
+    return hit;
   }
 
   let raw;
@@ -176,11 +176,13 @@ function readFullStepIndex(appData, filePath) {
     return null;
   }
 
+  const byLine = new Map();
   const byStep = new Map();
   const lines = raw.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line) continue;
+    byLine.set(i, line);
     try {
       const obj = JSON.parse(line);
       if (!obj || typeof obj !== 'object') continue;
@@ -191,14 +193,15 @@ function readFullStepIndex(appData, filePath) {
     }
   }
 
+  const entry = { key, byLine, byStep };
   if (stat.size <= MAX_FULL_INDEX_BYTES) {
     fullStepIndexCache.delete(filePath);
-    fullStepIndexCache.set(filePath, { key, byStep });
+    fullStepIndexCache.set(filePath, entry);
     if (fullStepIndexCache.size > MAX_FULL_INDEX_ENTRIES) {
       fullStepIndexCache.delete(fullStepIndexCache.keys().next().value);
     }
   }
-  return byStep;
+  return entry;
 }
 
 function capField(str, maxChars = MAX_FULL_FIELD_CHARS) {
@@ -207,12 +210,15 @@ function capField(str, maxChars = MAX_FULL_FIELD_CHARS) {
   return { text: str.slice(0, maxChars), length: str.length, capped: true };
 }
 
-export function buildFullStep(convId, stepIndex) {
+export function buildFullStep(convId, stepIndex, lineIndex = null) {
   if (!convId || !isValidConversationId(convId)) {
     return { exists: false, reason: 'invalid_conversation' };
   }
   const idx = Number(stepIndex);
-  if (!Number.isInteger(idx) || idx < 0) {
+  const lineIdx = lineIndex !== null && lineIndex !== undefined && lineIndex !== '' ? Number(lineIndex) : null;
+  const hasValidLine = lineIdx !== null && Number.isInteger(lineIdx) && lineIdx >= 0;
+  const hasValidStep = Number.isInteger(idx) && idx >= 0;
+  if (!hasValidLine && !hasValidStep) {
     return { exists: false, reason: 'invalid_step' };
   }
 
@@ -226,26 +232,35 @@ export function buildFullStep(convId, stepIndex) {
   const targetPath = hasFull ? fullPath : loc.transcriptPath;
   const sourceFile = hasFull ? 'transcript_full.jsonl' : 'transcript.jsonl';
 
-  let byStep = readFullStepIndex(loc.appData, targetPath);
-  let rawLine = byStep ? byStep.get(idx) : undefined;
+  const lookup = (indexObj) => {
+    if (!indexObj) return undefined;
+    if (hasValidLine) {
+      const exact = indexObj.byLine.get(lineIdx);
+      if (exact !== undefined) return exact;
+    }
+    return hasValidStep ? indexObj.byStep.get(idx) : undefined;
+  };
+
+  const fullIdxObj = readFullStepIndex(loc.appData, targetPath);
+  let rawLine = lookup(fullIdxObj);
   let actualSource = sourceFile;
 
   // Fallback to compact transcript if the step wasn't flushed to transcript_full.jsonl yet.
   if (rawLine === undefined && hasFull) {
-    const compactMap = readFullStepIndex(loc.appData, loc.transcriptPath);
-    rawLine = compactMap ? compactMap.get(idx) : undefined;
+    const compactIdxObj = readFullStepIndex(loc.appData, loc.transcriptPath);
+    rawLine = lookup(compactIdxObj);
     actualSource = 'transcript.jsonl';
   }
 
   if (rawLine === undefined) {
-    return { exists: false, conversationId: convId, stepIndex: idx, reason: 'step_not_found' };
+    return { exists: false, conversationId: convId, stepIndex: idx, lineIndex: lineIdx, reason: 'step_not_found' };
   }
 
   let step;
   try {
     step = JSON.parse(rawLine);
   } catch {
-    return { exists: false, conversationId: convId, stepIndex: idx, reason: 'parse_error' };
+    return { exists: false, conversationId: convId, stepIndex: idx, lineIndex: lineIdx, reason: 'parse_error' };
   }
 
   const content = capField(step.content || '');
@@ -263,7 +278,8 @@ export function buildFullStep(convId, stepIndex) {
   return {
     exists: true,
     conversationId: convId,
-    stepIndex: idx,
+    stepIndex: Number.isInteger(step.step_index) ? step.step_index : idx,
+    lineIndex: hasValidLine ? lineIdx : null,
     sourceFile: actualSource,
     content: content.text,
     contentLength: content.length,
@@ -380,34 +396,26 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
   subagents.sort((a, b) => (a.spawnStepIndex ?? 0) - (b.spawnStepIndex ?? 0));
 
   // Combined totals (main + subagents)
-  const mainSum = mainParsed.summary;
-  let combinedNew = mainSum.totalNewInput;
-  let combinedCache = mainSum.totalCacheRead;
-  let combinedOut = mainSum.totalOutput;
-  let combinedSteps = mainSum.totalSteps;
-  let combinedTools = mainSum.toolCallCount;
-  let combinedErrors = mainSum.errorCount;
-  let combinedCompactions = mainSum.compactionCount;
+  const buildCombined = (mainSum) => {
+    let combinedNew = mainSum.totalNewInput;
+    let combinedCache = mainSum.totalCacheRead;
+    let combinedOut = mainSum.totalOutput;
+    let combinedSteps = mainSum.totalSteps;
+    let combinedTools = mainSum.toolCallCount;
+    let combinedErrors = mainSum.errorCount;
+    let combinedCompactions = mainSum.compactionCount;
 
-  for (const sub of subagents) {
-    combinedNew += sub.totalNewInput;
-    combinedCache += sub.totalCacheRead;
-    combinedOut += sub.totalOutput;
-    combinedSteps += sub.totalSteps;
-    combinedTools += sub.toolCallCount;
-    combinedErrors += sub.errorCount;
-    combinedCompactions += sub.compactionCount;
-  }
-  const combinedIn = combinedNew + combinedCache;
-
-  return {
-    conversationId: convId,
-    exists: true,
-    etag,
-    unchanged: false,
-    updatedAt: new Date().toISOString(),
-    summary: mainSum,
-    combinedTotals: {
+    for (const sub of subagents) {
+      combinedNew += sub.totalNewInput;
+      combinedCache += sub.totalCacheRead;
+      combinedOut += sub.totalOutput;
+      combinedSteps += sub.totalSteps;
+      combinedTools += sub.toolCallCount;
+      combinedErrors += sub.errorCount;
+      combinedCompactions += sub.compactionCount;
+    }
+    const combinedIn = combinedNew + combinedCache;
+    return {
       totalNewInput: combinedNew,
       totalCacheRead: combinedCache,
       totalOutput: combinedOut,
@@ -418,13 +426,27 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
       errorCount: combinedErrors,
       compactionCount: combinedCompactions,
       subagentCount: subagents.length,
-    },
+    };
+  };
+
+  return {
+    conversationId: convId,
+    exists: true,
+    etag,
+    unchanged: false,
+    updatedAt: new Date().toISOString(),
+    summary: mainParsed.summary,
+    summaryAll: mainParsed.summaryAll,
+    combinedTotals: buildCombined(mainParsed.summary),
+    combinedTotalsAll: buildCombined(mainParsed.summaryAll),
     chart: mainParsed.chart,
     compactions: mainParsed.compactions,
+    rewinds: mainParsed.rewinds,
     truncatedEvents: mainParsed.truncatedEvents,
     modelErrors: mainParsed.modelErrors,
     subagents,
     tools: mainParsed.tools,
+    toolsAll: mainParsed.toolsAll,
     failedTools: mainParsed.failedTools,
     steps: mainParsed.steps,
   };
@@ -460,7 +482,11 @@ function startServer() {
       || '';
     const rawStep = data?.step ?? data?.stepIndex;
     const stepIndex = typeof rawStep === 'number' ? rawStep : Number.parseInt(String(rawStep ?? ''), 10);
-    return buildFullStep(convId, stepIndex);
+    const rawLine = data?.line ?? data?.lineIndex;
+    const lineIndex = rawLine !== undefined && rawLine !== ''
+      ? (typeof rawLine === 'number' ? rawLine : Number.parseInt(String(rawLine), 10))
+      : null;
+    return buildFullStep(convId, stepIndex, lineIndex);
   }, 'GET');
 
   app.run();

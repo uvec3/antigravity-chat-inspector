@@ -28,7 +28,9 @@
     viewModes: new Map(), // key -> 'md' | 'plain'
     expandedHeights: new Set(), // key
     breakdownScope: 'main', // 'main' | 'combined'
-    modelsOpen: null, // null = auto (open if > 1 model), or boolean
+    modelsOpen: null, // null = auto (open if >= 1 model), or boolean
+    selectedModels: new Set(), // empty = all models
+    showUndone: false,
     chartAxis: 'steps', // 'steps' | 'time'
     chartPreset: 'all', // 'all' | 'last100' | 'last50' | 'sinceCompact' | 'custom'
     chartView: { start: 0, end: 1 },
@@ -474,41 +476,59 @@
     state.expandedHeights.clear();
     state.breakdownScope = 'main';
     state.modelsOpen = null;
+    state.selectedModels.clear();
+    state.showUndone = false;
     state.chartPreset = 'all';
     state.chartView = { start: 0, end: 1 };
     state.stepLimit = STEP_PAGE_SIZE;
   }
 
-  async function ensureFullStep(stepIndex, force = false) {
+  function stepUid(item) {
+    if (!item) return -1;
+    return Number.isInteger(item.lineIndex) ? item.lineIndex : item.stepIndex;
+  }
+
+  function findStepByUid(steps, uid) {
+    return (steps || []).find((x) => stepUid(x) === uid) || (steps || []).find((x) => x.stepIndex === uid) || null;
+  }
+
+  async function ensureFullStep(uid, stepIndex = null, force = false) {
     const convId = state.convId;
-    if (!convId || !Number.isInteger(stepIndex) || stepIndex < 0) return;
-    const existing = state.fullSteps.get(stepIndex);
+    if (!convId || !Number.isInteger(uid) || uid < 0) return;
+    const existing = state.fullSteps.get(uid);
     if (!force && existing && (existing.status === 'loading' || existing.status === 'loaded')) {
       return;
     }
 
-    state.fullSteps.set(stepIndex, { status: 'loading', data: null, error: '' });
+    state.fullSteps.set(uid, { status: 'loading', data: null, error: '' });
     if (state.data) {
       renderCompactions(state.data);
       renderSteps(state.data);
     }
 
     try {
-      const qs = new URLSearchParams({ conversationId: convId, step: String(stepIndex) });
+      const st = findStepByUid(state.data?.steps, uid);
+      const resolvedStep = Number.isInteger(stepIndex) ? stepIndex : (st ? st.stepIndex : uid);
+      const qs = new URLSearchParams({ conversationId: convId, step: String(resolvedStep) });
+      if (st && Number.isInteger(st.lineIndex)) {
+        qs.set('line', String(st.lineIndex));
+      } else if (Number.isInteger(uid)) {
+        qs.set('line', String(uid));
+      }
       const res = await getJson(`/api/step?${qs.toString()}`, false);
       if (state.convId !== convId) return;
       if (!res || !res.exists) {
-        state.fullSteps.set(stepIndex, {
+        state.fullSteps.set(uid, {
           status: 'error',
           data: null,
           error: res?.reason || 'Not found in full transcript',
         });
       } else {
-        state.fullSteps.set(stepIndex, { status: 'loaded', data: res, error: '' });
+        state.fullSteps.set(uid, { status: 'loaded', data: res, error: '' });
       }
     } catch (err) {
       if (state.convId !== convId) return;
-      state.fullSteps.set(stepIndex, {
+      state.fullSteps.set(uid, {
         status: 'error',
         data: null,
         error: err?.message || 'Failed to load full step',
@@ -584,6 +604,32 @@
   });
 
   $('btn-refresh').addEventListener('click', () => poll(true));
+  $('btn-toggle-undone').addEventListener('click', () => setShowUndone(!state.showUndone));
+
+  function setShowUndone(nextVal) {
+    state.showUndone = Boolean(nextVal);
+    if (!state.showUndone && state.filter === 'undone') {
+      state.filter = 'all';
+    }
+    state.stepLimit = STEP_PAGE_SIZE;
+    if (state.chartPreset === 'custom') {
+      state.chartPreset = 'all';
+      state.chartView = { start: 0, end: 1 };
+    }
+    if (state.data) renderAll();
+  }
+
+  function activeSummary(d) {
+    return state.showUndone && d?.summaryAll ? d.summaryAll : d?.summary;
+  }
+
+  function activeCombinedTotals(d) {
+    return state.showUndone && d?.combinedTotalsAll ? d.combinedTotalsAll : d?.combinedTotals;
+  }
+
+  function activeTools(d) {
+    return state.showUndone && Array.isArray(d?.toolsAll) ? d.toolsAll : (d?.tools || []);
+  }
 
   // ---------- Tabs & Rendering ----------
   const TAB_IDS = ['overview', 'steps', 'tools', 'subagents'];
@@ -600,6 +646,7 @@
       panel.classList.toggle('hidden', panel.dataset.panel !== tabId);
     });
     if (scrollTop) window.scrollTo({ top: 0 });
+    if (state.data) renderModelFilterBar(state.data);
     if (tabId === 'overview' && state.data && scrollTop) {
       requestAnimationFrame(() => renderChart(state.data));
     }
@@ -640,6 +687,7 @@
     updateTabTitle(s);
 
     renderHeader(d);
+    renderModelFilterBar(d);
     renderKpis(d);
     renderTokenBreakdown(d);
     renderChart(d);
@@ -650,10 +698,25 @@
   }
 
   function renderHeader(d) {
-    const s = d.summary;
+    const s = activeSummary(d);
     const badge = $('conv-badge');
     badge.textContent = shortId(d.conversationId);
     badge.title = d.conversationId;
+
+    const undoneBtn = $('btn-toggle-undone');
+    const undoneSteps = d.summary?.undoneSteps || 0;
+    if (undoneBtn) {
+      if (undoneSteps > 0) {
+        undoneBtn.classList.remove('hidden');
+        undoneBtn.classList.toggle('active', state.showUndone);
+        undoneBtn.setAttribute('aria-pressed', String(state.showUndone));
+        undoneBtn.textContent = state.showUndone
+          ? `Showing undone (${undoneSteps})`
+          : `Show undone (${undoneSteps})`;
+      } else {
+        undoneBtn.classList.add('hidden');
+      }
+    }
 
     const pills = [];
     if (s.latestModel) {
@@ -665,51 +728,235 @@
     if (s.compactionCount > 0) {
       pills.push(`<span class="pill pill-cp">${s.compactionCount} compaction${s.compactionCount === 1 ? '' : 's'}</span>`);
     }
+    if ((d.rewinds || []).length > 0) {
+      const rwCount = d.rewinds.length;
+      pills.push(`<span class="pill pill-sys" title="${undoneSteps} undone step(s) across ${rwCount} rewind(s)">${rwCount} undo${rwCount === 1 ? '' : 's'} · ${undoneSteps} undone</span>`);
+    }
     if (s.lastTimestamp) {
       pills.push(`<span>Last step ${esc(fmtTime(s.lastTimestamp))}</span>`);
     }
     $('header-meta').innerHTML = pills.join('');
   }
 
+  function isModelFiltered() {
+    return state.selectedModels.size > 0;
+  }
+
+  function getScopeModels(d) {
+    const s = activeSummary(d);
+    const hasSubs = (d.subagents || []).length > 0 && activeCombinedTotals(d);
+    const useCombined = hasSubs && state.breakdownScope === 'combined';
+    const raw = useCombined ? mergeModelsUsed(d) : (s?.modelsUsed || []);
+    return [...raw].sort((a, b) => {
+      const ta = (a.cacheRead || 0) + (a.newInput || 0) + (a.output || 0);
+      const tb = (b.cacheRead || 0) + (b.newInput || 0) + (b.output || 0);
+      return tb - ta || (b.steps || 0) - (a.steps || 0);
+    });
+  }
+
+  function getFilteredChartPoints(d) {
+    let all = d?.chart || [];
+    if (!state.showUndone) {
+      all = all.filter((p) => !p.undone);
+    }
+    if (!isModelFiltered()) return all;
+    return all.filter((p) => state.selectedModels.has(p.model));
+  }
+
+  function getModelFilteredSteps(d) {
+    let all = d?.steps || [];
+    if (!state.showUndone) {
+      all = all.filter((st) => !st.undone);
+    }
+    if (!isModelFiltered()) return all;
+    const out = [];
+    let ownerModel = '';
+    for (const st of all) {
+      if (st.type === 'PLANNER_RESPONSE') {
+        ownerModel = st.model || '';
+        if (state.selectedModels.has(ownerModel)) out.push(st);
+      } else if (st.type === 'GENERIC') {
+        if (state.selectedModels.has(ownerModel)) out.push(st);
+      } else if (st.type === 'CHECKPOINT') {
+        out.push(st);
+      }
+    }
+    return out;
+  }
+
+  function applyModelFilterChange() {
+    state.stepLimit = STEP_PAGE_SIZE;
+    if (state.chartPreset === 'custom') {
+      state.chartPreset = 'all';
+      state.chartView = { start: 0, end: 1 };
+    }
+    if (!state.data) return;
+    renderModelFilterBar(state.data);
+    renderKpis(state.data);
+    renderTokenBreakdown(state.data);
+    renderChart(state.data);
+    renderSteps(state.data);
+  }
+
+  function toggleModelFilter(model) {
+    if (!state.data || !model) return;
+    const avail = getScopeModels(state.data).map((m) => m.model);
+    if (state.selectedModels.size === 0) {
+      state.selectedModels.add(model);
+    } else if (state.selectedModels.has(model)) {
+      state.selectedModels.delete(model);
+    } else {
+      state.selectedModels.add(model);
+      if (avail.length > 0 && avail.every((m) => state.selectedModels.has(m))) {
+        state.selectedModels.clear();
+      }
+    }
+    applyModelFilterChange();
+  }
+
+  function clearModelFilter() {
+    if (state.selectedModels.size === 0) return;
+    state.selectedModels.clear();
+    applyModelFilterChange();
+  }
+
+  function renderModelFilterBar(d) {
+    const bar = $('model-filter-bar');
+    if (!bar) return;
+    const models = getScopeModels(d);
+    const onRelevantTab = state.activeTab === 'overview' || state.activeTab === 'steps';
+    const shouldShow = onRelevantTab && (models.length > 1 || isModelFiltered());
+
+    if (!shouldShow) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+      return;
+    }
+
+    bar.classList.remove('hidden');
+    let grandTotal = 0;
+    for (const m of models) {
+      grandTotal += (m.cacheRead || 0) + (m.newInput || 0) + (m.output || 0);
+    }
+
+    const filtered = isModelFiltered();
+    const chips = [
+      `<span class="model-filter-label">Models</span>`,
+      `<button class="model-chip${!filtered ? ' active' : ''}" type="button" data-model-all>All <span>(${models.length})</span></button>`,
+    ];
+
+    for (const m of models) {
+      const mTot = (m.cacheRead || 0) + (m.newInput || 0) + (m.output || 0);
+      const isSelected = filtered && state.selectedModels.has(m.model);
+      chips.push(
+        `<button class="model-chip${isSelected ? ' active' : ''}" type="button" data-model-toggle="${esc(m.model)}" title="${esc(m.model)} — ${fmtExact(mTot)} tokens (${fmtShare(mTot, grandTotal)})">` +
+        `<span>${esc(shortModel(m.model))}</span>` +
+        `<span class="model-chip-pct">${fmtShare(mTot, grandTotal)}</span>` +
+        `</button>`
+      );
+    }
+
+    bar.innerHTML = chips.join('');
+    const allBtn = bar.querySelector('[data-model-all]');
+    if (allBtn) allBtn.addEventListener('click', clearModelFilter);
+    bar.querySelectorAll('[data-model-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => toggleModelFilter(btn.dataset.modelToggle));
+    });
+  }
+
   function renderKpis(d) {
-    const s = d.summary;
-    const lastPoint = d.chart.length ? d.chart[d.chart.length - 1] : null;
+    const s = activeSummary(d);
+    const filtered = isModelFiltered();
 
-    // 1. Current Context
-    $('kpi-context').textContent = fmtTok(s.currentContext);
-    $('kpi-context').title = `Exact: ${fmtExact(s.currentContext)} tokens`;
-    const ctxSub = lastPoint
-      ? `Peak ${fmtTok(s.peakContext)} · last +${fmtTok(lastPoint.inputTokens)} new / ${fmtTok(lastPoint.outputTokens)} out`
-      : `Peak ${fmtTok(s.peakContext)}`;
-    $('kpi-context-sub').textContent = ctxSub;
+    if (!filtered) {
+      const pts = getFilteredChartPoints(d);
+      const lastPoint = pts.length ? pts[pts.length - 1] : null;
 
-    // 2. Cache Hit Rate
+      // 1. Current Context
+      $('kpi-context').textContent = fmtTok(s.currentContext);
+      $('kpi-context').title = `Exact: ${fmtExact(s.currentContext)} tokens`;
+      const ctxSub = lastPoint
+        ? `Peak ${fmtTok(s.peakContext)} · last +${fmtTok(lastPoint.inputTokens)} new / ${fmtTok(lastPoint.outputTokens)} out`
+        : `Peak ${fmtTok(s.peakContext)}`;
+      $('kpi-context-sub').textContent = ctxSub;
+
+      // 2. Cache Hit Rate
+      const cacheEl = $('kpi-cache');
+      const rate = s.latestCacheHitRate;
+      cacheEl.textContent = fmtPct(rate);
+      cacheEl.className = 'kpi-value' + (rate == null ? '' : rate >= 0.8 ? ' good' : rate >= 0.4 ? ' warn' : '');
+      $('kpi-cache-sub').textContent = `Overall ${fmtPct(s.overallCacheHitRate)} · ${fmtTok(s.totalCacheRead)} cached`;
+
+      // 3. Cumulative Tokens
+      $('kpi-total').textContent = fmtTok(s.totalTokensProcessed);
+      $('kpi-total').title = `New: ${fmtExact(s.totalNewInput)} | Cached: ${fmtExact(s.totalCacheRead)} | Output: ${fmtExact(s.totalOutput)}`;
+      const denom = Math.max(1, s.totalTokensProcessed);
+      const pCache = (s.totalCacheRead / denom) * 100;
+      const pNew = (s.totalNewInput / denom) * 100;
+      const pOut = (s.totalOutput / denom) * 100;
+      $('kpi-token-bar').innerHTML =
+        `<span class="seg-cache" style="width:${pCache.toFixed(1)}%"></span>` +
+        `<span class="seg-new" style="width:${pNew.toFixed(1)}%"></span>` +
+        `<span class="seg-out" style="width:${pOut.toFixed(1)}%"></span>`;
+      $('kpi-total-sub').textContent =
+        `${fmtTok(s.totalNewInput)} new · ${fmtTok(s.totalOutput)} out`;
+
+      // 4. Steps & Health
+      $('kpi-steps').textContent = `${s.totalSteps} steps`;
+      const healthParts = [`${s.userTurns} turns`, `${s.toolCallCount} tools`];
+      if (s.compactionCount > 0) healthParts.push(`${s.compactionCount} compact`);
+      if (s.errorCount > 0) healthParts.push(`${s.errorCount} err`);
+      $('kpi-steps-sub').textContent = healthParts.join(' · ');
+      return;
+    }
+
+    // Filtered KPIs for selected model(s)
+    const pts = getFilteredChartPoints(d);
+    const fSteps = getModelFilteredSteps(d);
+    const lastPoint = pts.length ? pts[pts.length - 1] : null;
+    let peakCtx = 0;
+    let totalCache = 0;
+    let totalNew = 0;
+    let totalOut = 0;
+    for (const p of pts) {
+      if ((p.totalContext || 0) > peakCtx) peakCtx = p.totalContext || 0;
+      totalCache += p.cacheReadTokens || 0;
+      totalNew += p.inputTokens || 0;
+      totalOut += p.outputTokens || 0;
+    }
+    const curCtx = lastPoint ? lastPoint.totalContext : 0;
+    const totalTok = totalCache + totalNew + totalOut;
+    const totalIn = totalCache + totalNew;
+    const latestRate = lastPoint ? lastPoint.cacheHitRate : null;
+    const overallRate = totalIn > 0 ? totalCache / totalIn : null;
+
+    $('kpi-context').textContent = pts.length ? fmtTok(curCtx) : '—';
+    $('kpi-context').title = pts.length ? `Exact: ${fmtExact(curCtx)} tokens (filtered)` : 'No matching model steps';
+    $('kpi-context-sub').textContent = lastPoint
+      ? `Peak ${fmtTok(peakCtx)} · last +${fmtTok(lastPoint.inputTokens)} new / ${fmtTok(lastPoint.outputTokens)} out`
+      : 'Filtered model not in main chat';
+
     const cacheEl = $('kpi-cache');
-    const rate = s.latestCacheHitRate;
-    cacheEl.textContent = fmtPct(rate);
-    cacheEl.className = 'kpi-value' + (rate == null ? '' : rate >= 0.8 ? ' good' : rate >= 0.4 ? ' warn' : '');
-    $('kpi-cache-sub').textContent = `Overall ${fmtPct(s.overallCacheHitRate)} · ${fmtTok(s.totalCacheRead)} cached`;
+    cacheEl.textContent = fmtPct(latestRate);
+    cacheEl.className = 'kpi-value' + (latestRate == null ? '' : latestRate >= 0.8 ? ' good' : latestRate >= 0.4 ? ' warn' : '');
+    $('kpi-cache-sub').textContent = `Overall ${fmtPct(overallRate)} · ${fmtTok(totalCache)} cached`;
 
-    // 3. Cumulative Tokens
-    $('kpi-total').textContent = fmtTok(s.totalTokensProcessed);
-    $('kpi-total').title = `New: ${fmtExact(s.totalNewInput)} | Cached: ${fmtExact(s.totalCacheRead)} | Output: ${fmtExact(s.totalOutput)}`;
-    const denom = Math.max(1, s.totalTokensProcessed);
-    const pCache = (s.totalCacheRead / denom) * 100;
-    const pNew = (s.totalNewInput / denom) * 100;
-    const pOut = (s.totalOutput / denom) * 100;
+    $('kpi-total').textContent = fmtTok(totalTok);
+    $('kpi-total').title = `Filtered — New: ${fmtExact(totalNew)} | Cached: ${fmtExact(totalCache)} | Output: ${fmtExact(totalOut)}`;
+    const denom = Math.max(1, totalTok);
     $('kpi-token-bar').innerHTML =
-      `<span class="seg-cache" style="width:${pCache.toFixed(1)}%"></span>` +
-      `<span class="seg-new" style="width:${pNew.toFixed(1)}%"></span>` +
-      `<span class="seg-out" style="width:${pOut.toFixed(1)}%"></span>`;
-    $('kpi-total-sub').textContent =
-      `${fmtTok(s.totalNewInput)} new · ${fmtTok(s.totalOutput)} out`;
+      `<span class="seg-cache" style="width:${((totalCache / denom) * 100).toFixed(1)}%"></span>` +
+      `<span class="seg-new" style="width:${((totalNew / denom) * 100).toFixed(1)}%"></span>` +
+      `<span class="seg-out" style="width:${((totalOut / denom) * 100).toFixed(1)}%"></span>`;
+    $('kpi-total-sub').textContent = `${fmtTok(totalNew)} new · ${fmtTok(totalOut)} out (${fmtShare(totalTok, s.totalTokensProcessed)} of chat)`;
 
-    // 4. Steps & Health
-    $('kpi-steps').textContent = `${s.totalSteps} steps`;
-    const healthParts = [`${s.userTurns} turns`, `${s.toolCallCount} tools`];
-    if (s.compactionCount > 0) healthParts.push(`${s.compactionCount} compact`);
-    if (s.errorCount > 0) healthParts.push(`${s.errorCount} err`);
-    $('kpi-steps-sub').textContent = healthParts.join(' · ');
+    const modelStepCount = fSteps.filter((st) => st.type === 'PLANNER_RESPONSE').length;
+    const toolResCount = fSteps.filter((st) => st.type === 'GENERIC').length;
+    const errCount = fSteps.filter((st) => st.hasError).length;
+    $('kpi-steps').textContent = `${modelStepCount} model`;
+    const parts = [`${toolResCount} tools`, `${state.selectedModels.size} model${state.selectedModels.size === 1 ? '' : 's'}`];
+    if (errCount > 0) parts.push(`${errCount} err`);
+    $('kpi-steps-sub').textContent = parts.join(' · ');
   }
 
   function mergeModelsUsed(d) {
@@ -728,7 +975,7 @@
         entry.output += m.output || 0;
       }
     };
-    add(d.summary?.modelsUsed);
+    add(activeSummary(d)?.modelsUsed);
     for (const sub of d.subagents || []) {
       add(sub.modelsUsed);
     }
@@ -736,16 +983,50 @@
   }
 
   function getActiveBreakdown(d) {
-    const hasSubs = (d.subagents || []).length > 0 && d.combinedTotals;
+    const s = activeSummary(d);
+    const comb = activeCombinedTotals(d);
+    const hasSubs = (d.subagents || []).length > 0 && comb;
     const useCombined = hasSubs && state.breakdownScope === 'combined';
-    const src = useCombined ? d.combinedTotals : d.summary;
-    const cached = src.totalCacheRead || 0;
-    const fresh = src.totalNewInput || 0;
-    const out = src.totalOutput || 0;
+    const models = getScopeModels(d);
+    const filtered = isModelFiltered();
+
+    let scopeCached = 0;
+    let scopeFresh = 0;
+    let scopeOut = 0;
+    if (useCombined) {
+      scopeCached = comb.totalCacheRead || 0;
+      scopeFresh = comb.totalNewInput || 0;
+      scopeOut = comb.totalOutput || 0;
+    } else {
+      scopeCached = s.totalCacheRead || 0;
+      scopeFresh = s.totalNewInput || 0;
+      scopeOut = s.totalOutput || 0;
+    }
+    const scopeTotal = scopeCached + scopeFresh + scopeOut;
+
+    let cached = scopeCached;
+    let fresh = scopeFresh;
+    let out = scopeOut;
+    if (filtered) {
+      cached = 0;
+      fresh = 0;
+      out = 0;
+      for (const m of models) {
+        if (!state.selectedModels.has(m.model)) continue;
+        cached += m.cacheRead || 0;
+        fresh += m.newInput || 0;
+        out += m.output || 0;
+      }
+    }
     const total = cached + fresh + out;
-    const lastPoint = !useCombined && d.chart?.length ? d.chart[d.chart.length - 1] : null;
-    const models = useCombined ? mergeModelsUsed(d) : (d.summary?.modelsUsed || []);
-    return { hasSubs, useCombined, cached, fresh, out, total, lastPoint, models };
+    const pts = getFilteredChartPoints(d);
+    const lastPoint = !useCombined && pts.length ? pts[pts.length - 1] : null;
+    return {
+      hasSubs, useCombined, filtered,
+      cached, fresh, out, total,
+      scopeCached, scopeFresh, scopeOut, scopeTotal,
+      lastPoint, models,
+    };
   }
 
   function renderTokenBreakdown(d) {
@@ -769,7 +1050,12 @@
     const lp = info.lastPoint;
     const lastTotal = lp ? (lp.cacheReadTokens + lp.inputTokens + lp.outputTokens) : 0;
 
+    const filterNote = info.filtered
+      ? `<div style="margin-bottom:6px"><span class="filter-indicator-pill">Filtered: ${esc([...state.selectedModels].map(shortModel).join(', '))} (${fmtShare(info.total, info.scopeTotal)} of total)<button class="filter-clear-btn" type="button" data-clear-model-filter title="Clear model filter">×</button></span></div>`
+      : '';
+
     const rowsHtml = `
+      ${filterNote}
       <table class="token-table">
         <thead>
           <tr>
@@ -801,7 +1087,7 @@
           <tr class="total-row">
             <td><span class="token-type-cell"><i class="swatch swatch-total"></i>Total</span></td>
             <td class="num">${fmtExact(info.total)}</td>
-            <td class="num token-share-muted">100%</td>
+            <td class="num token-share-muted">${info.filtered ? fmtShare(info.total, info.scopeTotal) : '100%'}</td>
             ${showLast ? `<td class="num">${fmtExact(lastTotal)}</td>` : ''}
           </tr>
         </tbody>
@@ -809,34 +1095,66 @@
     `;
 
     let modelsHtml = '';
-    if (info.models.length > 1) {
-      const openModels = state.modelsOpen !== null ? state.modelsOpen : true;
+    if (info.models.length >= 1) {
+      const openModels = state.modelsOpen !== null ? state.modelsOpen : info.models.length > 1;
+      let sumCache = 0;
+      let sumNew = 0;
+      let sumOut = 0;
+      for (const m of info.models) {
+        sumCache += m.cacheRead || 0;
+        sumNew += m.newInput || 0;
+        sumOut += m.output || 0;
+      }
+      const sumTotal = sumCache + sumNew + sumOut;
+
       const mRows = info.models.map((m) => {
-        const mTot = (m.cacheRead || 0) + (m.newInput || 0) + (m.output || 0);
+        const mCache = m.cacheRead || 0;
+        const mNew = m.newInput || 0;
+        const mOut = m.output || 0;
+        const mTot = mCache + mNew + mOut;
+        const pctTotal = sumTotal > 0 ? (mTot / sumTotal) * 100 : 0;
+        const rowCls = info.models.length > 1
+          ? ('model-row' + (info.filtered ? (state.selectedModels.has(m.model) ? ' selected' : ' dimmed') : ''))
+          : '';
+        const clickAttr = info.models.length > 1 ? ` data-model-row="${esc(m.model)}"` : '';
         return `
-          <tr>
-            <td class="model-name-cell" title="${esc(m.model)}">${esc(shortModel(m.model))}</td>
+          <tr class="${rowCls}"${clickAttr} title="${info.models.length > 1 ? `Click to filter by ${esc(m.model)}` : esc(m.model)}">
+            <td class="model-name-cell">${esc(shortModel(m.model))}</td>
             <td class="num token-share-muted">${fmtExact(m.steps)}</td>
-            <td class="num" style="color:var(--ci-cache)">${fmtExact(m.cacheRead)}</td>
-            <td class="num" style="color:var(--ci-new)">${fmtExact(m.newInput)}</td>
-            <td class="num" style="color:var(--ci-out)">${fmtExact(m.output)}</td>
-            <td class="num"><strong>${fmtExact(mTot)}</strong></td>
+            <td class="num" style="color:var(--ci-cache)">
+              ${fmtExact(mCache)}
+              <span class="cell-sub-pct">${fmtShare(mCache, sumCache)}</span>
+            </td>
+            <td class="num" style="color:var(--ci-new)">
+              ${fmtExact(mNew)}
+              <span class="cell-sub-pct">${fmtShare(mNew, sumNew)}</span>
+            </td>
+            <td class="num" style="color:var(--ci-out)">
+              ${fmtExact(mOut)}
+              <span class="cell-sub-pct">${fmtShare(mOut, sumOut)}</span>
+            </td>
+            <td class="num">
+              <strong>${fmtExact(mTot)}</strong>
+              <span class="cell-sub-pct">${fmtShare(mTot, sumTotal)}</span>
+              <span class="share-bar-track"><span class="share-bar-fill" style="width:${pctTotal.toFixed(1)}%"></span></span>
+            </td>
           </tr>
         `;
       }).join('');
+      const hint = info.models.length > 1 ? ' · click a row to filter' : '';
       modelsHtml = `
         <details class="model-breakdown-details" data-models-details ${openModels ? 'open' : ''}>
-          <summary>By Model (${info.models.length} models used)</summary>
+          <summary>By Model (${info.models.length} model${info.models.length === 1 ? '' : 's'}${hint})</summary>
           <div class="model-table-wrap">
             <table class="token-table">
               <thead>
                 <tr>
                   <th>Model</th>
                   <th class="num">Steps</th>
-                  <th class="num">Cached</th>
-                  <th class="num">New</th>
-                  <th class="num">Out</th>
-                  <th class="num">Total</th>
+                  <th class="num">Cached<span class="cell-sub-pct">% of cached</span></th>
+                  <th class="num">New<span class="cell-sub-pct">% of new</span></th>
+                  <th class="num">Out<span class="cell-sub-pct">% of out</span></th>
+                  <th class="num">Total<span class="cell-sub-pct">% of all</span></th>
                 </tr>
               </thead>
               <tbody>${mRows}</tbody>
@@ -853,6 +1171,12 @@
         state.modelsOpen = det.open;
       });
     }
+    body.querySelectorAll('[data-model-row]').forEach((row) => {
+      row.addEventListener('click', () => toggleModelFilter(row.dataset.modelRow));
+    });
+    body.querySelectorAll('[data-clear-model-filter]').forEach((btn) => {
+      btn.addEventListener('click', clearModelFilter);
+    });
   }
 
   // ---------- Interactive Zoomable Timeline Chart ----------
@@ -915,7 +1239,7 @@
   }
 
   function computePresetView(d, preset) {
-    const points = d?.chart || [];
+    const points = getFilteredChartPoints(d);
     const n = points.length;
     if (n <= 1 || preset === 'all') return { start: 0, end: 1 };
 
@@ -946,7 +1270,7 @@
   }
 
   function applyChartView(start, end, preset = 'custom') {
-    const n = state.data?.chart?.length || 1;
+    const n = getFilteredChartPoints(state.data).length || 1;
     const minSpan = Math.min(1, Math.max(0.004, 6 / Math.max(6, n)));
     let s = Number.isFinite(start) ? start : 0;
     let e = Number.isFinite(end) ? end : 1;
@@ -992,8 +1316,8 @@
     const metaStrip = $('chart-meta-strip');
     const minimapWrap = $('minimap-wrap');
     const tooltip = $('chart-tooltip');
-    const points = d.chart || [];
-    const compactions = d.compactions || [];
+    const points = getFilteredChartPoints(d);
+    const compactions = (d.compactions || []).filter((cp) => state.showUndone || !cp.undone);
 
     // Update legend & preset button UI state
     $('chart-legend').querySelectorAll('[data-series]').forEach((btn) => {
@@ -1012,6 +1336,9 @@
       metaStrip.classList.add('hidden');
       minimapWrap.classList.add('hidden');
       tooltip.classList.add('hidden');
+      emptyEl.textContent = isModelFiltered()
+        ? 'No model steps in this conversation match the active model filter.'
+        : 'No model steps recorded yet.';
       emptyEl.classList.remove('hidden');
       return;
     }
@@ -1204,15 +1531,16 @@
       const yCache = padT + plotH - hCache;
       const yNew = yCache - hNew;
       const yOut = yNew - hOut;
+      const opAttr = p.undone ? ' opacity="0.34"' : '';
 
       if (hCache > 0.35) {
-        barParts.push(`<rect x="${x.toFixed(1)}" y="${yCache.toFixed(1)}" width="${barW.toFixed(1)}" height="${hCache.toFixed(1)}" fill="var(--ci-cache)" rx="${barW >= 4 ? 1 : 0}" />`);
+        barParts.push(`<rect x="${x.toFixed(1)}" y="${yCache.toFixed(1)}" width="${barW.toFixed(1)}" height="${hCache.toFixed(1)}" fill="var(--ci-cache)" rx="${barW >= 4 ? 1 : 0}"${opAttr} />`);
       }
       if (hNew > 0.35) {
-        barParts.push(`<rect x="${x.toFixed(1)}" y="${yNew.toFixed(1)}" width="${barW.toFixed(1)}" height="${hNew.toFixed(1)}" fill="var(--ci-new)" rx="${barW >= 4 ? 1 : 0}" />`);
+        barParts.push(`<rect x="${x.toFixed(1)}" y="${yNew.toFixed(1)}" width="${barW.toFixed(1)}" height="${hNew.toFixed(1)}" fill="var(--ci-new)" rx="${barW >= 4 ? 1 : 0}"${opAttr} />`);
       }
       if (hOut > 0.35) {
-        barParts.push(`<rect x="${x.toFixed(1)}" y="${yOut.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOut.toFixed(1)}" fill="var(--ci-out)" rx="${barW >= 4 ? 1 : 0}" />`);
+        barParts.push(`<rect x="${x.toFixed(1)}" y="${yOut.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOut.toFixed(1)}" fill="var(--ci-out)" rx="${barW >= 4 ? 1 : 0}"${opAttr} />`);
       }
     }
     parts.push(`<g clip-path="url(#ci-plot-clip)">${barParts.join('')}</g>`);
@@ -1253,6 +1581,30 @@
           );
         }
       });
+    }
+
+    // Undo / Rewind boundary markers when Show Undone is active
+    if (state.showUndone && (d.rewinds || []).length > 0) {
+      for (const rw of d.rewinds) {
+        let u;
+        if (axis === 'time' && tSpan > 0 && rw.createdAt) {
+          const rt = Date.parse(rw.createdAt);
+          u = Number.isFinite(rt) ? Math.max(0, Math.min(1, (rt - tMin) / tSpan)) : NaN;
+        } else {
+          let posIdx = points.findIndex((p) => Number.isInteger(p.lineIndex) && p.lineIndex >= rw.lineIndex);
+          if (posIdx === -1) posIdx = n;
+          u = posIdx / Math.max(1, n);
+        }
+        if (!Number.isFinite(u) || u < viewStart || u > viewEnd) continue;
+        const x = xOfNorm(u);
+        parts.push(
+          `<line x1="${x.toFixed(1)}" y1="${padT - 3}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="var(--ci-sys)" stroke-width="1.5" stroke-dasharray="2 2" />`
+        );
+        const lx = Math.min(W - padR - 18, Math.max(padL + 18, x));
+        parts.push(
+          `<text x="${lx.toFixed(1)}" y="${padT - 4}" text-anchor="middle" fill="var(--ci-sys)" font-size="8.5" font-weight="600" font-family="var(--ci-font-mono)">undo</text>`
+        );
+      }
     }
 
     // Crosshair group (updated dynamically on pointermove)
@@ -1345,7 +1697,7 @@
     }
 
     if (state.chartSeries.cp) {
-      for (const cp of d.compactions || []) {
+      for (const cp of (d.compactions || []).filter((c) => state.showUndone || !c.undone)) {
         const u = compactionNormX(cp, points, n, axis, ts, tMin, tSpan);
         const x = u * W;
         parts.push(`<line x1="${x.toFixed(1)}" y1="0" x2="${x.toFixed(1)}" y2="${H}" stroke="var(--ci-cp)" stroke-width="1" opacity="0.8" />`);
@@ -1406,7 +1758,7 @@
       : '';
 
     tooltip.innerHTML = `
-      <div class="tt-title">Step #${p.stepIndex} · ${esc(shortModel(p.model))}</div>
+      <div class="tt-title">Step #${p.stepIndex} · ${esc(shortModel(p.model))}${p.undone ? ' <span class="pill pill-sys">Undone</span>' : ''}</div>
       ${timeLine ? `<div class="tt-sub">${esc(timeLine)}</div>` : ''}
       <div class="tt-row"><span>Total context</span><strong>${fmtExact(p.totalContext)}</strong></div>
       <div class="tt-row"><span style="color:var(--ci-cache)">Cached read</span><span>${fmtExact(p.cacheReadTokens)}</span></div>
@@ -1438,7 +1790,10 @@
     $('breakdown-scope-toggle').querySelectorAll('[data-breakdown-scope]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.breakdownScope = btn.dataset.breakdownScope;
-        if (state.data) renderTokenBreakdown(state.data);
+        if (state.data) {
+          renderModelFilterBar(state.data);
+          renderTokenBreakdown(state.data);
+        }
       });
     });
 
@@ -1447,13 +1802,32 @@
       if (!state.data) return;
       const info = getActiveBreakdown(state.data);
       const label = info.useCombined ? 'Combined (Main + Subagents)' : 'Main Conversation';
+      const filterSuffix = info.filtered ? ` · Filtered: ${[...state.selectedModels].join(', ')}` : '';
       const lines = [
-        `Chat Inspector — Exact Token Breakdown (${label})`,
+        `Chat Inspector — Exact Token Breakdown (${label}${filterSuffix})`,
         `Cached Read: ${fmtExact(info.cached)} (${fmtShare(info.cached, info.total)})`,
         `New Input:   ${fmtExact(info.fresh)} (${fmtShare(info.fresh, info.total)})`,
         `Output:      ${fmtExact(info.out)} (${fmtShare(info.out, info.total)})`,
         `Total:       ${fmtExact(info.total)}`,
       ];
+      if (info.models.length >= 1) {
+        let sCache = 0;
+        let sNew = 0;
+        let sOut = 0;
+        for (const m of info.models) {
+          sCache += m.cacheRead || 0;
+          sNew += m.newInput || 0;
+          sOut += m.output || 0;
+        }
+        const sTot = sCache + sNew + sOut;
+        lines.push('', 'By Model:');
+        for (const m of info.models) {
+          const mTot = (m.cacheRead || 0) + (m.newInput || 0) + (m.output || 0);
+          lines.push(
+            `- ${m.model} (${m.steps} steps): Total ${fmtExact(mTot)} (${fmtShare(mTot, sTot)}) | Cached ${fmtExact(m.cacheRead)} (${fmtShare(m.cacheRead, sCache)}) | New ${fmtExact(m.newInput)} (${fmtShare(m.newInput, sNew)}) | Out ${fmtExact(m.output)} (${fmtShare(m.output, sOut)})`
+          );
+        }
+      }
       const btn = $('btn-copy-tokens');
       try {
         await navigator.clipboard.writeText(lines.join('\n'));
@@ -1587,7 +1961,7 @@
         if (svgX >= chartCtx.padL - 4 && svgX <= chartCtx.W - chartCtx.padR + 4) {
           const idx = findNearestChartPoint(svgX);
           const p = idx != null ? chartCtx.points[idx] : null;
-          if (p) jumpToStep(p.stepIndex);
+          if (p) jumpToStep(stepUid(p));
         }
       }
     });
@@ -1668,10 +2042,11 @@
   })();
 
   function renderCompactions(d) {
-    const cps = d.compactions || [];
-    const truncs = d.truncatedEvents || [];
-    const errs = d.modelErrors || [];
-    const totalCount = cps.length + truncs.length + errs.length;
+    const cps = (d.compactions || []).filter((c) => state.showUndone || !c.undone);
+    const rewinds = d.rewinds || [];
+    const truncs = (d.truncatedEvents || []).filter((t) => state.showUndone || !t.undone);
+    const errs = (d.modelErrors || []).filter((e) => state.showUndone || !e.undone);
+    const totalCount = cps.length + rewinds.length + truncs.length + errs.length;
 
     const badge = $('badge-compactions');
     const overviewCount = $('overview-events-count');
@@ -1687,21 +2062,47 @@
 
     const body = $('body-compactions');
     if (totalCount === 0) {
-      body.innerHTML = '<div class="muted-note">No compactions, truncations, or model errors in this conversation.</div>';
+      body.innerHTML = '<div class="muted-note">No compactions, rewinds, truncations, or model errors in this conversation.</div>';
       return;
     }
 
     const html = [];
 
+    rewinds.forEach((rw) => {
+      const rangeStr = rw.discardedFromStep === rw.discardedToStep
+        ? `#${rw.discardedFromStep}`
+        : `#${rw.discardedFromStep}–#${rw.discardedToStep}`;
+      const tokStr = rw.discardedTotalTokens > 0
+        ? `${fmtExact(rw.discardedTotalTokens)} tok spent (${fmtTok(rw.discardedCacheRead)} cached · ${fmtTok(rw.discardedNewInput)} new · ${fmtTok(rw.discardedOutput)} out)`
+        : '0 tokens';
+      html.push(`
+        <div class="event-card" style="border-style:dashed;border-color:var(--ci-sys)">
+          <div class="event-head">
+            <div class="step-row-left">
+              <span class="pill pill-sys">Undo / Rewind #${rw.rewindId}</span>
+              <span class="step-idx">Rewound to #${rw.rewoundToStep}</span>
+              <span class="step-time">${esc(fmtTime(rw.createdAt))}</span>
+            </div>
+            <span class="event-delta">${rw.discardedSteps} step${rw.discardedSteps === 1 ? '' : 's'} (${rangeStr})</span>
+          </div>
+          <div class="event-preview">${esc(tokStr)}</div>
+          <div style="margin-top:6px">
+            <button class="secondary-btn" type="button" data-toggle-undone-card>${state.showUndone ? 'Hide undone steps' : 'Show undone steps'}</button>
+          </div>
+        </div>
+      `);
+    });
+
     cps.forEach((cp, idx) => {
+      const uid = stepUid(cp);
       const deltaStr = cp.afterContext != null
         ? `${fmtTok(cp.beforeContext)} → ${fmtTok(cp.afterContext)} (${cp.savedTokens >= 0 ? '-' : '+'}${fmtTok(Math.abs(cp.savedTokens))}${cp.savedPct != null ? ` / ${fmtPct(cp.savedPct)}` : ''})`
         : `${fmtTok(cp.beforeContext)} → awaiting next step`;
-      const isOpen = state.openCompactions.has(cp.stepIndex);
-      const fullEntry = state.fullSteps.get(cp.stepIndex);
+      const isOpen = state.openCompactions.has(uid);
+      const fullEntry = state.fullSteps.get(uid);
       const fullData = fullEntry?.status === 'loaded' ? fullEntry.data : null;
       const summaryText = fullData ? fullData.content : cp.summary;
-      const viewKey = `cp:${cp.stepIndex}`;
+      const viewKey = `cp:${uid}`;
       const mode = getViewMode(viewKey, 'CHECKPOINT');
       const isTall = state.expandedHeights.has(viewKey);
 
@@ -1723,13 +2124,14 @@
           <div class="event-head">
             <div class="step-row-left">
               <span class="pill pill-cp">Compaction #${idx + 1}</span>
+              ${cp.undone ? '<span class="pill pill-sys">Undone</span>' : ''}
               <span class="step-idx">Step #${cp.stepIndex}</span>
               <span class="step-time">${esc(fmtTime(cp.createdAt))}</span>
             </div>
             <span class="event-delta ${cp.savedTokens > 0 ? 'saved' : ''}">${esc(deltaStr)}</span>
           </div>
           <div class="event-preview">${esc(cp.preview)}</div>
-          <details class="inline-details" data-cp-details="${cp.stepIndex}" ${isOpen ? 'open' : ''}>
+          <details class="inline-details" data-cp-details="${uid}" data-cp-step="${cp.stepIndex}" ${isOpen ? 'open' : ''}>
             <summary>View full compaction summary</summary>
             <div class="content-toolbar" style="margin-top:6px">
               <div class="content-toolbar-left">
@@ -1741,13 +2143,13 @@
               </div>
               <div class="content-toolbar-right">
                 <button class="mini-btn" type="button" data-toggle-height="${viewKey}">${isTall ? 'Collapse height' : 'Full height'}</button>
-                <button class="mini-btn" type="button" data-copy-cp="${cp.stepIndex}">Copy</button>
+                <button class="mini-btn" type="button" data-copy-cp="${uid}">Copy</button>
               </div>
             </div>
             ${renderedBody}
           </details>
           <div style="margin-top:6px">
-            <button class="secondary-btn" type="button" data-jump-step="${cp.stepIndex}">Jump to step #${cp.stepIndex}</button>
+            <button class="secondary-btn" type="button" data-jump-step="${uid}">Jump to step #${cp.stepIndex}</button>
           </div>
         </div>
       `);
@@ -1759,6 +2161,7 @@
           <div class="event-head">
             <div class="step-row-left">
               <span class="pill pill-err">Model Error</span>
+              ${err.undone ? '<span class="pill pill-sys">Undone</span>' : ''}
               <span class="step-idx">Step #${err.stepIndex}</span>
               ${err.errorCode ? `<span class="pill pill-mono">${esc(err.errorCode)}</span>` : ''}
             </div>
@@ -1771,7 +2174,7 @@
 
     if (truncs.length > 0) {
       const items = truncs.slice(-10).reverse().map((t) =>
-        `<button class="chip-btn" type="button" data-jump-step="${t.stepIndex}">#${t.stepIndex} ${esc(t.toolName || t.type)} (${esc(t.fields.join(', '))})</button>`
+        `<button class="chip-btn" type="button" data-jump-step="${stepUid(t)}">#${t.stepIndex} ${esc(t.toolName || t.type)} (${esc(t.fields.join(', '))})</button>`
       ).join('');
       html.push(`
         <div class="event-card">
@@ -1788,23 +2191,28 @@
     bindJumpButtons(body);
     bindContentControls(body);
 
+    body.querySelectorAll('[data-toggle-undone-card]').forEach((btn) => {
+      btn.addEventListener('click', () => setShowUndone(!state.showUndone));
+    });
+
     body.querySelectorAll('[data-cp-details]').forEach((el) => {
       el.addEventListener('toggle', () => {
-        const idx = Number(el.dataset.cpDetails);
+        const uid = Number(el.dataset.cpDetails);
+        const stIdx = Number(el.dataset.cpStep);
         if (el.open) {
-          state.openCompactions.add(idx);
-          ensureFullStep(idx);
+          state.openCompactions.add(uid);
+          ensureFullStep(uid, stIdx);
         } else {
-          state.openCompactions.delete(idx);
+          state.openCompactions.delete(uid);
         }
       });
     });
 
     body.querySelectorAll('[data-copy-cp]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const idx = Number(btn.dataset.copyCp);
-        const fullData = state.fullSteps.get(idx)?.data;
-        const cp = cps.find((c) => c.stepIndex === idx);
+        const uid = Number(btn.dataset.copyCp);
+        const fullData = state.fullSteps.get(uid)?.data;
+        const cp = cps.find((c) => stepUid(c) === uid);
         const text = fullData ? fullData.content : (cp?.summary || '');
         try {
           await navigator.clipboard.writeText(text);
@@ -1872,10 +2280,11 @@
   }
 
   function renderTools(d) {
-    const tools = d.tools || [];
-    const failed = d.failedTools || [];
+    const tools = activeTools(d);
+    const failed = (d.failedTools || []).filter((f) => state.showUndone || !f.undone);
+    const s = activeSummary(d);
     const badge = $('badge-tools');
-    badge.textContent = failed.length > 0 ? `${d.summary.toolCallCount} · ${failed.length}!` : String(d.summary.toolCallCount);
+    badge.textContent = failed.length > 0 ? `${s.toolCallCount} · ${failed.length}!` : String(s.toolCallCount);
     badge.className = 'tab-badge' + (failed.length > 0 ? ' alert' : '');
 
     const body = $('body-tools');
@@ -1908,10 +2317,11 @@
           <div class="event-head">
             <div class="step-row-left">
               <span class="pill pill-err">${esc(f.name)}</span>
+              ${f.undone ? '<span class="pill pill-sys">Undone</span>' : ''}
               <span class="step-idx">#${f.stepIndex}</span>
               ${f.exitCode != null ? `<span class="pill pill-mono">exit ${f.exitCode}</span>` : ''}
             </div>
-            <button class="secondary-btn" type="button" data-jump-step="${f.stepIndex}">Inspect</button>
+            <button class="secondary-btn" type="button" data-jump-step="${stepUid(f)}">Inspect</button>
           </div>
           <div class="event-preview">${esc(f.summary)} — ${esc(f.error)}</div>
         </div>
@@ -1932,14 +2342,19 @@
     { id: 'checkpoint', label: 'Checkpoints', match: (st) => st.type === 'CHECKPOINT' },
     { id: 'system', label: 'System', match: (st) => st.type === 'SYSTEM_MESSAGE' },
     { id: 'errors', label: 'Errors', match: (st) => st.hasError },
+    { id: 'undone', label: 'Undone', match: (st) => Boolean(st.undone), onlyWhenUndone: true },
   ];
 
   function renderSteps(d) {
-    const allSteps = d.steps || [];
-    $('badge-steps').textContent = String(allSteps.length);
+    const allSteps = getModelFilteredSteps(d);
+    const totalUnfiltered = (d.steps || []).filter((st) => state.showUndone || !st.undone).length;
+    $('badge-steps').textContent = isModelFiltered()
+      ? `${allSteps.length}/${totalUnfiltered}`
+      : String(totalUnfiltered);
 
     // Filter chips with counts
-    const chipsHtml = FILTER_DEFS.map((def) => {
+    const activeDefs = FILTER_DEFS.filter((def) => !def.onlyWhenUndone || state.showUndone);
+    const chipsHtml = activeDefs.map((def) => {
       const count = allSteps.filter(def.match).length;
       const active = state.filter === def.id ? ' active' : '';
       return `<button class="chip-btn${active}" type="button" data-filter="${def.id}">${def.label} <span>${count}</span></button>`;
@@ -1953,7 +2368,7 @@
       });
     });
 
-    const activeDef = FILTER_DEFS.find((f) => f.id === state.filter) || FILTER_DEFS[0];
+    const activeDef = activeDefs.find((f) => f.id === state.filter) || activeDefs[0];
     const q = state.search.trim().toLowerCase();
 
     let filtered = allSteps.filter((st) => {
@@ -1985,19 +2400,19 @@
 
     listEl.innerHTML = visible.map((st) => renderStepItem(st)).join('');
 
-    // Wire expand/collapse and inner drawer actions
+    // Wire expand/collapse and inner drawer actions (keyed by unique lineIndex)
     listEl.querySelectorAll('.step-row-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset.stepIndex);
-        if (state.expandedSteps.has(idx)) {
-          state.expandedSteps.delete(idx);
+        const uid = Number(btn.dataset.stepUid);
+        if (state.expandedSteps.has(uid)) {
+          state.expandedSteps.delete(uid);
           renderSteps(state.data);
         } else {
-          state.expandedSteps.add(idx);
-          const st = allSteps.find((x) => x.stepIndex === idx);
+          state.expandedSteps.add(uid);
+          const st = findStepByUid(allSteps, uid);
           renderSteps(state.data);
           if (needsFullLoad(st)) {
-            ensureFullStep(idx);
+            ensureFullStep(uid, st?.stepIndex);
           }
         }
       });
@@ -2005,29 +2420,30 @@
 
     listEl.querySelectorAll('[data-load-full]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset.loadFull);
-        ensureFullStep(idx, true);
+        const uid = Number(btn.dataset.loadFull);
+        const st = findStepByUid(allSteps, uid);
+        ensureFullStep(uid, st?.stepIndex, true);
       });
     });
 
     listEl.querySelectorAll('[data-thinking-details]').forEach((el) => {
       el.addEventListener('toggle', () => {
-        const idx = Number(el.dataset.thinkingDetails);
+        const uid = Number(el.dataset.thinkingDetails);
         if (el.open) {
-          state.openThinking.add(idx);
+          state.openThinking.add(uid);
         } else {
-          state.openThinking.delete(idx);
+          state.openThinking.delete(uid);
         }
       });
     });
 
     listEl.querySelectorAll('[data-toggle-raw]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset.toggleRaw);
-        if (state.rawOpenSteps.has(idx)) {
-          state.rawOpenSteps.delete(idx);
+        const uid = Number(btn.dataset.toggleRaw);
+        if (state.rawOpenSteps.has(uid)) {
+          state.rawOpenSteps.delete(uid);
         } else {
-          state.rawOpenSteps.add(idx);
+          state.rawOpenSteps.add(uid);
         }
         renderSteps(state.data);
       });
@@ -2035,9 +2451,9 @@
 
     listEl.querySelectorAll('[data-copy-raw]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const idx = Number(btn.dataset.copyRaw);
-        const st = allSteps.find((x) => x.stepIndex === idx);
-        const fullData = state.fullSteps.get(idx)?.data;
+        const uid = Number(btn.dataset.copyRaw);
+        const st = findStepByUid(allSteps, uid);
+        const fullData = state.fullSteps.get(uid)?.data;
         const text = fullData ? fullData.rawJson : (st?.rawJson || '');
         if (!text) return;
         try {
@@ -2052,9 +2468,9 @@
 
     listEl.querySelectorAll('[data-copy-content]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const idx = Number(btn.dataset.copyContent);
-        const st = allSteps.find((x) => x.stepIndex === idx);
-        const fullData = state.fullSteps.get(idx)?.data;
+        const uid = Number(btn.dataset.copyContent);
+        const st = findStepByUid(allSteps, uid);
+        const fullData = state.fullSteps.get(uid)?.data;
         const text = fullData ? fullData.content : (st?.content || '');
         try {
           await navigator.clipboard.writeText(text);
@@ -2091,12 +2507,14 @@
   }
 
   function renderStepItem(st) {
-    const isOpen = state.expandedSteps.has(st.stepIndex);
-    const isRaw = state.rawOpenSteps.has(st.stepIndex);
+    const uid = stepUid(st);
+    const isOpen = state.expandedSteps.has(uid);
+    const isRaw = state.rawOpenSteps.has(uid);
     const cls = [
       'step-item',
       st.type === 'CHECKPOINT' ? 'checkpoint' : '',
       st.hasError ? 'has-error' : '',
+      st.undone ? 'undone' : '',
     ].filter(Boolean).join(' ');
 
     const tokLine = st.totalContext != null
@@ -2109,6 +2527,9 @@
       : '';
 
     const extraPills = [];
+    if (st.undone) {
+      extraPills.push(`<span class="pill pill-sys" title="Removed by Undo (Rewind #${st.rewindId || 1})">Undone</span>`);
+    }
     if (st.exitCode != null && st.exitCode !== 0) {
       extraPills.push(`<span class="pill pill-err">exit ${st.exitCode}</span>`);
     }
@@ -2120,8 +2541,8 @@
     }
 
     return `
-      <div class="${cls}" data-step-card="${st.stepIndex}">
-        <button class="step-row-btn" type="button" data-step-index="${st.stepIndex}" aria-expanded="${isOpen}">
+      <div class="${cls}" data-step-card="${uid}">
+        <button class="step-row-btn" type="button" data-step-uid="${uid}" aria-expanded="${isOpen}">
           <div class="step-row-top">
             <div class="step-row-left">
               <span class="step-idx">#${st.stepIndex}</span>
@@ -2140,8 +2561,9 @@
   }
 
   function renderStepDrawer(st, isRaw) {
+    const uid = stepUid(st);
     const blocks = [];
-    const fullEntry = state.fullSteps.get(st.stepIndex);
+    const fullEntry = state.fullSteps.get(uid);
     const fullData = fullEntry?.status === 'loaded' ? fullEntry.data : null;
 
     // Token breakdown grid for model steps
@@ -2161,6 +2583,7 @@
     const meta = [
       `source: ${st.source || '—'}`,
       `status: ${st.status || '—'}`,
+      st.undone ? `undone (rewind #${st.rewindId || 1})` : '',
       st.model ? `model: ${st.model}` : '',
       st.exitCode != null ? `exit_code: ${st.exitCode}` : '',
       st.errorCode ? `error_code: ${st.errorCode}` : '',
@@ -2199,11 +2622,11 @@
     // Thinking preview (formatted as Markdown)
     const thinkingText = fullData ? fullData.thinking : st.thinking;
     if (thinkingText) {
-      const thinkOpen = state.openThinking.has(st.stepIndex);
+      const thinkOpen = state.openThinking.has(uid);
       const thinkLen = fullData ? fullData.thinkingLength : thinkingText.length;
       const thinkClipped = fullData ? fullData.thinkingCapped : st.thinkingTruncated;
       blocks.push(`
-        <details class="inline-details" data-thinking-details="${st.stepIndex}" ${thinkOpen ? 'open' : ''}>
+        <details class="inline-details" data-thinking-details="${uid}" ${thinkOpen ? 'open' : ''}>
           <summary>Thinking (${esc(fmtChars(thinkLen))}${thinkClipped ? ', capped' : fullData ? ', full' : ''})</summary>
           <div class="md-body" style="margin-top:5px">${renderMarkdown(thinkingText)}</div>
         </details>
@@ -2220,7 +2643,7 @@
           : 'Content';
       const contentLen = fullData ? fullData.contentLength : contentText.length;
       const isClipped = fullData ? fullData.contentCapped : st.contentTruncated;
-      const viewKey = `step:${st.stepIndex}`;
+      const viewKey = `step:${uid}`;
       const mode = getViewMode(viewKey, st.type);
       const isTall = state.expandedHeights.has(viewKey);
 
@@ -2241,7 +2664,7 @@
                 <button class="seg-btn${mode === 'plain' ? ' active' : ''}" type="button" data-set-mode="${viewKey}" data-mode="plain">Plain</button>
               </div>
               <button class="mini-btn" type="button" data-toggle-height="${viewKey}">${isTall ? 'Collapse height' : 'Full height'}</button>
-              <button class="mini-btn" type="button" data-copy-content="${st.stepIndex}">Copy</button>
+              <button class="mini-btn" type="button" data-copy-content="${uid}">Copy</button>
             </div>
           </div>
           ${contentBody}
@@ -2262,14 +2685,14 @@
     }
 
     const loadFullBtn = !fullData
-      ? `<button class="secondary-btn" type="button" data-load-full="${st.stepIndex}" ${fullEntry?.status === 'loading' ? 'disabled' : ''}>${fullEntry?.status === 'loading' ? 'Loading full…' : 'Load full version'}</button>`
+      ? `<button class="secondary-btn" type="button" data-load-full="${uid}" ${fullEntry?.status === 'loading' ? 'disabled' : ''}>${fullEntry?.status === 'loading' ? 'Loading full…' : 'Load full version'}</button>`
       : '';
 
     blocks.push(`
       <div class="drawer-actions">
         ${loadFullBtn}
-        <button class="secondary-btn" type="button" data-toggle-raw="${st.stepIndex}">${isRaw ? 'Hide Raw JSON' : 'Show Raw JSON'}</button>
-        <button class="secondary-btn" type="button" data-copy-raw="${st.stepIndex}">Copy JSON</button>
+        <button class="secondary-btn" type="button" data-toggle-raw="${uid}">${isRaw ? 'Hide Raw JSON' : 'Show Raw JSON'}</button>
+        <button class="secondary-btn" type="button" data-copy-raw="${uid}">Copy JSON</button>
       </div>
       ${isRaw ? `<pre class="code-block">${esc(prettyRaw)}${rawIsClipped ? '\n… (raw line clipped)' : ''}</pre>` : ''}
     `);
@@ -2304,29 +2727,48 @@
     });
   }
 
-  function jumpToStep(stepIndex) {
+  function jumpToStep(targetUid) {
     state.filter = 'all';
     state.search = '';
     $('step-search').value = '';
-    state.expandedSteps.add(stepIndex);
+
+    const rawMatch = findStepByUid(state.data?.steps, targetUid);
+    const uid = rawMatch ? stepUid(rawMatch) : targetUid;
+    if (rawMatch?.undone && !state.showUndone) {
+      state.showUndone = true;
+      if (state.data) renderAll();
+    }
+    state.expandedSteps.add(uid);
+
+    // Clear model filter only if the target step is hidden by it.
+    let visiblePool = getModelFilteredSteps(state.data);
+    if (isModelFiltered() && !visiblePool.some((s) => stepUid(s) === uid)) {
+      state.selectedModels.clear();
+      if (state.data) {
+        renderModelFilterBar(state.data);
+        renderKpis(state.data);
+        renderTokenBreakdown(state.data);
+        renderChart(state.data);
+      }
+      visiblePool = getModelFilteredSteps(state.data);
+    }
 
     // Ensure the step is inside the mounted page window.
-    const all = state.data?.steps || [];
-    const ordered = state.newestFirst ? [...all].reverse() : all;
-    const pos = ordered.findIndex((s) => s.stepIndex === stepIndex);
+    const ordered = state.newestFirst ? [...visiblePool].reverse() : visiblePool;
+    const pos = ordered.findIndex((s) => stepUid(s) === uid);
     if (pos >= state.stepLimit) {
       state.stepLimit = pos + 25;
     }
 
-    const st = all.find((x) => x.stepIndex === stepIndex);
+    const st = findStepByUid(visiblePool, uid);
     setActiveTab('steps');
     renderSteps(state.data);
     if (needsFullLoad(st)) {
-      ensureFullStep(stepIndex);
+      ensureFullStep(uid, st?.stepIndex);
     }
 
     requestAnimationFrame(() => {
-      const card = document.querySelector(`[data-step-card="${stepIndex}"]`);
+      const card = document.querySelector(`[data-step-card="${uid}"]`);
       if (card) {
         card.scrollIntoView({ behavior: 'smooth', block: 'center' });
         card.classList.add('highlight');

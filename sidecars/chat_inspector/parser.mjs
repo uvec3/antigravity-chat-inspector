@@ -74,47 +74,78 @@ function hasNum(v) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
+function createAccumulator() {
+  return {
+    toolsMap: new Map(),
+    modelsMap: new Map(),
+    totalNewInput: 0,
+    totalCacheRead: 0,
+    totalOutput: 0,
+    currentContext: 0,
+    peakContext: 0,
+    latestCacheHitRate: null,
+    latestModel: '',
+    prevModel: '',
+    modelSwitches: 0,
+    userTurns: 0,
+    modelSteps: 0,
+    totalSteps: 0,
+    totalToolCalls: 0,
+    compactionCount: 0,
+    errorCount: 0,
+    truncatedCount: 0,
+    firstTimestamp: '',
+    lastTimestamp: '',
+  };
+}
+
+function finalizeSummary(acc, undoMeta) {
+  const totalInputAll = acc.totalNewInput + acc.totalCacheRead;
+  const overallCacheHitRate = totalInputAll > 0 ? acc.totalCacheRead / totalInputAll : null;
+  const tools = [...acc.toolsMap.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  const modelsUsed = [...acc.modelsMap.values()].sort((a, b) => b.steps - a.steps);
+  return {
+    summary: {
+      currentContext: acc.currentContext,
+      peakContext: acc.peakContext,
+      latestCacheHitRate: acc.latestCacheHitRate,
+      overallCacheHitRate,
+      totalNewInput: acc.totalNewInput,
+      totalCacheRead: acc.totalCacheRead,
+      totalOutput: acc.totalOutput,
+      totalTokensProcessed: acc.totalNewInput + acc.totalCacheRead + acc.totalOutput,
+      userTurns: acc.userTurns,
+      modelSteps: acc.modelSteps,
+      totalSteps: acc.totalSteps,
+      toolCallCount: acc.totalToolCalls,
+      compactionCount: acc.compactionCount,
+      errorCount: acc.errorCount,
+      truncatedCount: acc.truncatedCount,
+      latestModel: acc.latestModel,
+      modelSwitches: acc.modelSwitches,
+      modelsUsed,
+      firstTimestamp: acc.firstTimestamp,
+      lastTimestamp: acc.lastTimestamp,
+      ...undoMeta,
+    },
+    tools,
+  };
+}
+
 /**
  * Parses a full `transcript.jsonl` string into KPIs, chart points, compactions,
- * tool aggregates, errors, and normalized step entries.
+ * rewind/undo events, tool aggregates, errors, and normalized step entries.
  */
 export function parseTranscript(rawText) {
   const lines = typeof rawText === 'string' && rawText.length > 0
     ? rawText.split(/\r?\n/)
     : [];
 
-  const steps = [];
-  const chart = [];
-  const compactions = [];
-  const truncatedEvents = [];
-  const modelErrors = [];
-  const failedTools = [];
-  const toolsMap = new Map(); // name -> { name, count, errors, nonZeroExits, lastStepIndex }
-  const modelsMap = new Map(); // model -> { model, steps, newInput, cacheRead, output }
-
-  let totalNewInput = 0;
-  let totalCacheRead = 0;
-  let totalOutput = 0;
-  let currentContext = 0;
-  let peakContext = 0;
-  let latestCacheHitRate = null;
-  let latestModel = '';
-  let prevModel = '';
-  let modelSwitches = 0;
-  let userTurns = 0;
-  let modelSteps = 0;
-  let totalToolCalls = 0;
-  let errorCount = 0;
-  let firstTimestamp = '';
-  let lastTimestamp = '';
-
-  // For pairing PLANNER_RESPONSE.tool_calls with subsequent GENERIC results.
-  let activeCalls = [];
-  let activePlannerIndex = NaN;
-  let genericOffset = 0;
-
-  // Pending checkpoints awaiting the next PLANNER_RESPONSE to measure afterContext.
-  const pendingCompactions = [];
+  // Pass 1: Parse JSONL lines and detect undo/rewind branches via backward step_index jumps.
+  const rawEntries = [];
+  const activeStack = [];
+  const rewinds = [];
+  const rewindBeforeLine = new Set();
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -130,6 +161,89 @@ export function parseTranscript(rawText) {
     if (!step || typeof step !== 'object') continue;
 
     const stepIndex = Number.isInteger(step.step_index) ? step.step_index : i;
+    const entry = {
+      lineIndex: i,
+      rawLine: line,
+      step,
+      stepIndex,
+      undone: false,
+      rewindId: null,
+    };
+
+    if (activeStack.length > 0 && activeStack[activeStack.length - 1].stepIndex >= stepIndex) {
+      const popped = [];
+      while (activeStack.length > 0 && activeStack[activeStack.length - 1].stepIndex >= stepIndex) {
+        popped.push(activeStack.pop());
+      }
+      popped.reverse();
+      const rewindId = rewinds.length + 1;
+      let discardedModelSteps = 0;
+      let discardedNewInput = 0;
+      let discardedCacheRead = 0;
+      let discardedOutput = 0;
+
+      for (const p of popped) {
+        p.undone = true;
+        p.rewindId = rewindId;
+        if (p.step.type === 'PLANNER_RESPONSE') {
+          discardedModelSteps++;
+          discardedNewInput += numOrZero(p.step.input_tokens);
+          discardedCacheRead += numOrZero(p.step.cache_read_tokens);
+          discardedOutput += numOrZero(p.step.output_tokens);
+        }
+      }
+
+      rewinds.push({
+        rewindId,
+        lineIndex: i,
+        createdAt: typeof step.created_at === 'string' ? step.created_at : '',
+        rewoundToStep: stepIndex,
+        discardedFromStep: popped[0].stepIndex,
+        discardedToStep: popped[popped.length - 1].stepIndex,
+        discardedSteps: popped.length,
+        discardedModelSteps,
+        discardedNewInput,
+        discardedCacheRead,
+        discardedOutput,
+        discardedTotalTokens: discardedNewInput + discardedCacheRead + discardedOutput,
+      });
+      rewindBeforeLine.add(i);
+    }
+
+    activeStack.push(entry);
+    rawEntries.push(entry);
+  }
+
+  // Pass 2: Build normalized step records, chart points, compactions, and active vs. all aggregates.
+  const steps = [];
+  const chart = [];
+  const compactions = [];
+  const truncatedEvents = [];
+  const modelErrors = [];
+  const failedTools = [];
+
+  const accActive = createAccumulator();
+  const accAll = createAccumulator();
+
+  let activeCalls = [];
+  let activePlannerIndex = NaN;
+  let genericOffset = 0;
+  let lastContextAny = 0;
+  const pendingCompactions = [];
+
+  for (const entry of rawEntries) {
+    const { lineIndex, rawLine: line, step, stepIndex, undone, rewindId } = entry;
+
+    // Reset branch-local pairing state at rewind boundaries so undone branches don't bleed into active steps.
+    if (rewindBeforeLine.has(lineIndex)) {
+      activeCalls = [];
+      activePlannerIndex = NaN;
+      genericOffset = 0;
+      pendingCompactions.length = 0;
+      lastContextAny = accActive.currentContext;
+    }
+
+    const targets = undone ? [accAll] : [accActive, accAll];
     const source = String(step.source || '');
     const type = String(step.type || '');
     const status = String(step.status || '');
@@ -144,13 +258,13 @@ export function parseTranscript(rawText) {
       ? step.truncated_fields.filter((f) => typeof f === 'string')
       : [];
 
-    if (createdAt) {
-      if (!firstTimestamp) firstTimestamp = createdAt;
-      lastTimestamp = createdAt;
-    }
-
-    if (type === 'USER_INPUT') {
-      userTurns++;
+    for (const acc of targets) {
+      acc.totalSteps++;
+      if (createdAt) {
+        if (!acc.firstTimestamp) acc.firstTimestamp = createdAt;
+        acc.lastTimestamp = createdAt;
+      }
+      if (type === 'USER_INPUT') acc.userTurns++;
     }
 
     let inputTokens = null;
@@ -165,7 +279,6 @@ export function parseTranscript(rawText) {
     let hasError = Boolean(error) || status === 'ERROR' || type === 'ERROR_MESSAGE' || (exitCode !== null && exitCode !== 0);
 
     if (type === 'PLANNER_RESPONSE') {
-      modelSteps++;
       const hasTokenData = hasNum(step.input_tokens) || hasNum(step.cache_read_tokens) || hasNum(step.output_tokens);
       if (hasTokenData) {
         inputTokens = numOrZero(step.input_tokens);
@@ -174,15 +287,8 @@ export function parseTranscript(rawText) {
         const totalIn = inputTokens + cacheReadTokens;
         totalContext = totalIn + outputTokens;
         cacheHitRate = totalIn > 0 ? cacheReadTokens / totalIn : null;
+        lastContextAny = totalContext;
 
-        totalNewInput += inputTokens;
-        totalCacheRead += cacheReadTokens;
-        totalOutput += outputTokens;
-        currentContext = totalContext;
-        if (totalContext > peakContext) peakContext = totalContext;
-        if (cacheHitRate !== null) latestCacheHitRate = cacheHitRate;
-
-        // Resolve any checkpoints waiting to measure post-compaction context.
         while (pendingCompactions.length > 0) {
           const cp = pendingCompactions.shift();
           cp.afterContext = totalIn;
@@ -194,40 +300,53 @@ export function parseTranscript(rawText) {
         }
       }
 
-      if (model) {
-        if (prevModel && prevModel !== model) {
-          modelSwitches++;
-          modelChanged = true;
-        }
-        prevModel = model;
-        latestModel = model;
-
-        let mEntry = modelsMap.get(model);
-        if (!mEntry) {
-          mEntry = { model, steps: 0, newInput: 0, cacheRead: 0, output: 0 };
-          modelsMap.set(model, mEntry);
-        }
-        mEntry.steps++;
-        mEntry.newInput += inputTokens || 0;
-        mEntry.cacheRead += cacheReadTokens || 0;
-        mEntry.output += outputTokens || 0;
-      }
-
       const rawCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
       activeCalls = rawCalls;
       activePlannerIndex = stepIndex;
       genericOffset = 0;
 
+      for (const acc of targets) {
+        acc.modelSteps++;
+        if (hasTokenData) {
+          acc.totalNewInput += inputTokens;
+          acc.totalCacheRead += cacheReadTokens;
+          acc.totalOutput += outputTokens;
+          acc.currentContext = totalContext;
+          if (totalContext > acc.peakContext) acc.peakContext = totalContext;
+          if (cacheHitRate !== null) acc.latestCacheHitRate = cacheHitRate;
+        }
+        if (model) {
+          if (acc.prevModel && acc.prevModel !== model) {
+            acc.modelSwitches++;
+            if (acc === (undone ? accAll : accActive)) modelChanged = true;
+          }
+          acc.prevModel = model;
+          acc.latestModel = model;
+
+          let mEntry = acc.modelsMap.get(model);
+          if (!mEntry) {
+            mEntry = { model, steps: 0, newInput: 0, cacheRead: 0, output: 0 };
+            acc.modelsMap.set(model, mEntry);
+          }
+          mEntry.steps++;
+          mEntry.newInput += inputTokens || 0;
+          mEntry.cacheRead += cacheReadTokens || 0;
+          mEntry.output += outputTokens || 0;
+        }
+      }
+
       toolCallsSummary = rawCalls.map((tc) => {
         const name = typeof tc?.name === 'string' ? tc.name : 'unknown';
-        totalToolCalls++;
-        let tEntry = toolsMap.get(name);
-        if (!tEntry) {
-          tEntry = { name, count: 0, errors: 0, nonZeroExits: 0, lastStepIndex: stepIndex };
-          toolsMap.set(name, tEntry);
+        for (const acc of targets) {
+          acc.totalToolCalls++;
+          let tEntry = acc.toolsMap.get(name);
+          if (!tEntry) {
+            tEntry = { name, count: 0, errors: 0, nonZeroExits: 0, lastStepIndex: stepIndex };
+            acc.toolsMap.set(name, tEntry);
+          }
+          tEntry.count++;
+          tEntry.lastStepIndex = stepIndex;
         }
-        tEntry.count++;
-        tEntry.lastStepIndex = stepIndex;
         return {
           name,
           summary: describeToolCall(tc),
@@ -237,7 +356,10 @@ export function parseTranscript(rawText) {
 
       if (hasTokenData) {
         chart.push({
+          lineIndex,
           stepIndex,
+          undone,
+          rewindId,
           createdAt,
           model,
           inputTokens,
@@ -262,15 +384,20 @@ export function parseTranscript(rawText) {
 
       if (hasError) {
         const tName = pairedToolName || 'tool';
-        let tEntry = toolsMap.get(tName);
-        if (!tEntry) {
-          tEntry = { name: tName, count: 0, errors: 0, nonZeroExits: 0, lastStepIndex: stepIndex };
-          toolsMap.set(tName, tEntry);
+        for (const acc of targets) {
+          let tEntry = acc.toolsMap.get(tName);
+          if (!tEntry) {
+            tEntry = { name: tName, count: 0, errors: 0, nonZeroExits: 0, lastStepIndex: stepIndex };
+            acc.toolsMap.set(tName, tEntry);
+          }
+          tEntry.errors++;
+          if (exitCode !== null && exitCode !== 0) tEntry.nonZeroExits++;
         }
-        tEntry.errors++;
-        if (exitCode !== null && exitCode !== 0) tEntry.nonZeroExits++;
         failedTools.push({
+          lineIndex,
           stepIndex,
+          undone,
+          rewindId,
           createdAt,
           name: tName,
           summary: pairedToolSummary || tName,
@@ -283,9 +410,12 @@ export function parseTranscript(rawText) {
     } else if (type === 'CHECKPOINT') {
       const { text: summaryText, truncated: summaryTruncated } = clipText(step.content || '', MAX_CONTENT_CHARS);
       const cp = {
+        lineIndex,
         stepIndex,
+        undone,
+        rewindId,
         createdAt,
-        beforeContext: currentContext,
+        beforeContext: lastContextAny,
         afterContext: null,
         afterStepIndex: null,
         savedTokens: null,
@@ -296,9 +426,13 @@ export function parseTranscript(rawText) {
       };
       compactions.push(cp);
       pendingCompactions.push(cp);
+      for (const acc of targets) acc.compactionCount++;
     } else if (type === 'ERROR_MESSAGE') {
       modelErrors.push({
+        lineIndex,
         stepIndex,
+        undone,
+        rewindId,
         createdAt,
         errorCode,
         error: error || oneLine(step.content || 'Model error', 240),
@@ -306,17 +440,21 @@ export function parseTranscript(rawText) {
     }
 
     if (hasError) {
-      errorCount++;
+      for (const acc of targets) acc.errorCount++;
     }
 
     if (truncatedFields.length > 0) {
       truncatedEvents.push({
+        lineIndex,
         stepIndex,
+        undone,
+        rewindId,
         createdAt,
         type,
         toolName: pairedToolName,
         fields: truncatedFields,
       });
+      for (const acc of targets) acc.truncatedCount++;
     }
 
     const { text: contentText, truncated: contentTruncated } = clipText(step.content || '', MAX_CONTENT_CHARS);
@@ -324,7 +462,10 @@ export function parseTranscript(rawText) {
     const { text: rawJsonText, truncated: rawTruncated } = clipText(line, MAX_RAW_CHARS);
 
     steps.push({
+      lineIndex,
       stepIndex,
+      undone,
+      rewindId,
       source,
       type,
       status,
@@ -354,40 +495,38 @@ export function parseTranscript(rawText) {
     });
   }
 
-  const totalInputAll = totalNewInput + totalCacheRead;
-  const overallCacheHitRate = totalInputAll > 0 ? totalCacheRead / totalInputAll : null;
+  let undoneSteps = 0;
+  let undoneNewInput = 0;
+  let undoneCacheRead = 0;
+  let undoneOutput = 0;
+  for (const rw of rewinds) {
+    undoneSteps += rw.discardedSteps;
+    undoneNewInput += rw.discardedNewInput;
+    undoneCacheRead += rw.discardedCacheRead;
+    undoneOutput += rw.discardedOutput;
+  }
+  const undoMeta = {
+    rewindCount: rewinds.length,
+    undoneSteps,
+    undoneNewInput,
+    undoneCacheRead,
+    undoneOutput,
+    undoneTotalTokens: undoneNewInput + undoneCacheRead + undoneOutput,
+  };
 
-  const tools = [...toolsMap.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-  const modelsUsed = [...modelsMap.values()].sort((a, b) => b.steps - a.steps);
+  const activeFinal = finalizeSummary(accActive, undoMeta);
+  const allFinal = finalizeSummary(accAll, undoMeta);
 
   return {
-    summary: {
-      currentContext,
-      peakContext,
-      latestCacheHitRate,
-      overallCacheHitRate,
-      totalNewInput,
-      totalCacheRead,
-      totalOutput,
-      totalTokensProcessed: totalNewInput + totalCacheRead + totalOutput,
-      userTurns,
-      modelSteps,
-      totalSteps: steps.length,
-      toolCallCount: totalToolCalls,
-      compactionCount: compactions.length,
-      errorCount,
-      truncatedCount: truncatedEvents.length,
-      latestModel,
-      modelSwitches,
-      modelsUsed,
-      firstTimestamp,
-      lastTimestamp,
-    },
+    summary: activeFinal.summary,
+    summaryAll: allFinal.summary,
     chart,
     compactions,
+    rewinds,
     truncatedEvents,
     modelErrors,
-    tools,
+    tools: activeFinal.tools,
+    toolsAll: allFinal.tools,
     failedTools,
     steps,
   };
