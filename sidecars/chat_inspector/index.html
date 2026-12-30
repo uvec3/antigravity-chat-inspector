@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chat Inspector</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="header">
+      <div class="header-top">
+        <div class="header-title-row">
+          <span id="live-dot" class="live-dot" title="Live polling"></span>
+          <h1 class="title">Chat Inspector</h1>
+          <span id="conv-badge" class="pill pill-mono" title="Conversation ID"></span>
+        </div>
+        <button id="btn-refresh" class="icon-btn" type="button" title="Refresh now" aria-label="Refresh">
+          ↻
+        </button>
+      </div>
+      <div id="header-meta" class="header-meta"></div>
+      <nav id="tab-bar" class="tab-bar hidden" role="tablist" aria-label="Inspector sections">
+        <button id="tab-overview" class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
+          <span>Overview</span>
+          <span id="badge-compactions" class="tab-badge hidden">0</span>
+        </button>
+        <button id="tab-steps" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-steps" data-tab="steps">
+          <span>Steps</span>
+          <span id="badge-steps" class="tab-badge">0</span>
+        </button>
+        <button id="tab-tools" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-tools" data-tab="tools">
+          <span>Tools</span>
+          <span id="badge-tools" class="tab-badge">0</span>
+        </button>
+        <button id="tab-subagents" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-subagents" data-tab="subagents">
+          <span>Subagents</span>
+          <span id="badge-subagents" class="tab-badge">0</span>
+        </button>
+      </nav>
+    </header>
+
+    <main id="content" class="content">
+      <section id="empty-state" class="empty-state hidden">
+        <div class="empty-title" id="empty-title">Waiting for conversation…</div>
+        <div class="empty-body" id="empty-body">
+          Start a message in the open chat and live token, compaction, tool, and step metrics will appear here automatically.
+        </div>
+      </section>
+
+      <div id="dashboard" class="dashboard hidden">
+        <!-- Tab Panel: Overview -->
+        <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview" data-panel="overview">
+          <!-- KPI Summary Grid -->
+          <div class="kpi-grid" aria-label="Session telemetry">
+            <div class="kpi-card">
+              <div class="kpi-label">Current Context</div>
+              <div id="kpi-context" class="kpi-value">—</div>
+              <div id="kpi-context-sub" class="kpi-sub"></div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Cache Hit Rate</div>
+              <div id="kpi-cache" class="kpi-value">—</div>
+              <div id="kpi-cache-sub" class="kpi-sub"></div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Cumulative Tokens</div>
+              <div id="kpi-total" class="kpi-value">—</div>
+              <div id="kpi-token-bar" class="stacked-bar" aria-hidden="true"></div>
+              <div id="kpi-total-sub" class="kpi-sub"></div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Steps &amp; Health</div>
+              <div id="kpi-steps" class="kpi-value">—</div>
+              <div id="kpi-steps-sub" class="kpi-sub"></div>
+            </div>
+          </div>
+
+          <!-- Context Growth & Compaction Chart -->
+          <div class="card chart-card">
+            <div class="card-header">
+              <div class="card-title">Context Growth &amp; Compactions</div>
+              <div class="legend">
+                <span class="legend-item"><i class="swatch swatch-cache"></i>Cached</span>
+                <span class="legend-item"><i class="swatch swatch-new"></i>New</span>
+                <span class="legend-item"><i class="swatch swatch-out"></i>Out</span>
+                <span class="legend-item"><i class="swatch swatch-cp"></i>Compact</span>
+              </div>
+            </div>
+            <div id="chart-wrap" class="chart-wrap">
+              <div id="chart-empty" class="muted-note hidden">No model steps recorded yet.</div>
+              <svg id="context-chart" class="context-chart" role="img" aria-label="Context size per model step"></svg>
+              <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+            </div>
+          </div>
+
+          <!-- Compactions & Context Events -->
+          <div class="card panel-card">
+            <div class="card-header" style="margin-bottom:6px">
+              <div class="card-title">Compactions &amp; Context Events</div>
+              <span id="overview-events-count" class="section-badge">0</span>
+            </div>
+            <div id="body-compactions" class="panel-stack"></div>
+          </div>
+        </section>
+
+        <!-- Tab Panel: Steps -->
+        <section id="panel-steps" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-steps" data-panel="steps">
+          <div class="card panel-card">
+            <div class="steps-toolbar">
+              <div id="step-filters" class="filter-chips" role="group" aria-label="Filter steps by type"></div>
+              <div class="steps-controls">
+                <input id="step-search" class="search-input" type="search" placeholder="Filter steps, tools, errors…" />
+                <button id="btn-sort" class="chip-btn" type="button" title="Toggle sort order">Newest ↓</button>
+              </div>
+            </div>
+            <div id="steps-list" class="steps-list"></div>
+            <div id="steps-footer" class="steps-footer hidden">
+              <button id="btn-load-more" class="secondary-btn" type="button">Show more steps</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab Panel: Tools -->
+        <section id="panel-tools" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-tools" data-panel="tools">
+          <div class="card panel-card">
+            <div class="card-header" style="margin-bottom:6px">
+              <div class="card-title">Tools &amp; Errors</div>
+            </div>
+            <div id="body-tools" class="panel-stack"></div>
+          </div>
+        </section>
+
+        <!-- Tab Panel: Subagents -->
+        <section id="panel-subagents" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-subagents" data-panel="subagents">
+          <div class="card panel-card">
+            <div class="card-header" style="margin-bottom:6px">
+              <div class="card-title">Subagents</div>
+            </div>
+            <div id="body-subagents" class="panel-stack"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

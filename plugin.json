@@ -1,0 +1,15 @@
+{
+  "name": "chat-inspector",
+  "displayName": "Chat Inspector",
+  "version": "1.0.0",
+  "description": "Live side-pane inspector for the active conversation: cached vs. new tokens, context growth & compaction checkpoints, under-the-hood step timeline, tool calls & errors, and subagent rollups.",
+  "author": "uvec3",
+  "homepage": "https://github.com/uvec3/antigravity-chat-inspector",
+  "repository": "https://github.com/uvec3/antigravity-chat-inspector",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Chat Inspector side pane for this conversation",
+    "Summarize cached vs. new token usage and compactions in this chat",
+    "Check which tools failed or used the most calls in this session"
+  ]
+}
