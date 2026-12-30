@@ -77,21 +77,63 @@
             </div>
           </div>
 
-          <!-- Context Growth & Compaction Chart -->
-          <div class="card chart-card">
-            <div class="card-header">
-              <div class="card-title">Context Growth &amp; Compactions</div>
-              <div class="legend">
-                <span class="legend-item"><i class="swatch swatch-cache"></i>Cached</span>
-                <span class="legend-item"><i class="swatch swatch-new"></i>New</span>
-                <span class="legend-item"><i class="swatch swatch-out"></i>Out</span>
-                <span class="legend-item"><i class="swatch swatch-cp"></i>Compact</span>
+          <!-- Exact Token Breakdown Card -->
+          <div class="card breakdown-card">
+            <div class="card-header breakdown-header">
+              <div class="card-title">Exact Token Breakdown</div>
+              <div class="breakdown-controls">
+                <div id="breakdown-scope-toggle" class="seg-toggle hidden" role="group" aria-label="Token breakdown scope">
+                  <button class="seg-btn active" type="button" data-breakdown-scope="main">Main</button>
+                  <button class="seg-btn" type="button" data-breakdown-scope="combined">Combined</button>
+                </div>
+                <button id="btn-copy-tokens" class="mini-btn" type="button" title="Copy exact token counts">Copy</button>
               </div>
             </div>
+            <div id="token-breakdown-body"></div>
+          </div>
+
+          <!-- Context Growth & Compaction Chart -->
+          <div class="card chart-card">
+            <div class="card-header chart-header">
+              <div class="card-title">Context Growth &amp; Compactions</div>
+              <div id="chart-legend" class="legend" role="group" aria-label="Toggle chart series">
+                <button class="legend-btn active" type="button" data-series="cache" aria-pressed="true"><i class="swatch swatch-cache"></i>Cached</button>
+                <button class="legend-btn active" type="button" data-series="new" aria-pressed="true"><i class="swatch swatch-new"></i>New</button>
+                <button class="legend-btn active" type="button" data-series="out" aria-pressed="true"><i class="swatch swatch-out"></i>Out</button>
+                <button class="legend-btn active" type="button" data-series="cp" aria-pressed="true"><i class="swatch swatch-cp"></i>Compact</button>
+              </div>
+            </div>
+            <div id="chart-toolbar" class="chart-toolbar">
+              <div class="chart-toolbar-group" role="group" aria-label="Chart range presets">
+                <button class="mini-btn active" type="button" data-chart-preset="all">All</button>
+                <button class="mini-btn" type="button" data-chart-preset="last100">Last 100</button>
+                <button class="mini-btn" type="button" data-chart-preset="last50">Last 50</button>
+                <button id="btn-preset-compact" class="mini-btn hidden" type="button" data-chart-preset="sinceCompact">Since compact</button>
+              </div>
+              <div class="chart-toolbar-group">
+                <div class="seg-toggle" role="group" aria-label="X-axis scale">
+                  <button class="seg-btn active" type="button" data-chart-axis="steps">Steps</button>
+                  <button class="seg-btn" type="button" data-chart-axis="time">Time</button>
+                </div>
+                <div class="zoom-group" role="group" aria-label="Zoom controls">
+                  <button id="btn-zoom-out" class="mini-btn zoom-btn" type="button" title="Zoom out" aria-label="Zoom out">−</button>
+                  <button id="btn-zoom-in" class="mini-btn zoom-btn" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+                  <button id="btn-zoom-reset" class="mini-btn hidden" type="button" title="Reset zoom">Reset</button>
+                </div>
+              </div>
+            </div>
+            <div id="chart-meta-strip" class="chart-meta-strip hidden"></div>
             <div id="chart-wrap" class="chart-wrap">
               <div id="chart-empty" class="muted-note hidden">No model steps recorded yet.</div>
               <svg id="context-chart" class="context-chart" role="img" aria-label="Context size per model step"></svg>
               <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+            </div>
+            <div id="minimap-wrap" class="minimap-wrap hidden" aria-label="Chart timeline overview scrubber">
+              <svg id="minimap-chart" class="minimap-chart"></svg>
+              <div id="minimap-window" class="minimap-window">
+                <div class="minimap-handle left" data-handle="left" title="Drag to resize start"></div>
+                <div class="minimap-handle right" data-handle="right" title="Drag to resize end"></div>
+              </div>
             </div>
           </div>
 

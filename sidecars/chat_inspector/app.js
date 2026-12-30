@@ -27,9 +27,17 @@
     openThinking: new Set(),
     viewModes: new Map(), // key -> 'md' | 'plain'
     expandedHeights: new Set(), // key
+    breakdownScope: 'main', // 'main' | 'combined'
+    modelsOpen: null, // null = auto (open if > 1 model), or boolean
+    chartAxis: 'steps', // 'steps' | 'time'
+    chartPreset: 'all', // 'all' | 'last100' | 'last50' | 'sinceCompact' | 'custom'
+    chartView: { start: 0, end: 1 },
+    chartSeries: { cache: true, new: true, out: true, cp: true },
     pollTimer: null,
     inFlight: false,
   };
+
+  let chartCtx = null;
 
   const currentConvId = () => window.sidecar?.conversationId || params.get('conversationId') || '';
 
@@ -92,6 +100,49 @@
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return '';
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function fmtDateTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  }
+
+  function fmtTickTime(ms, multiDay, showSeconds) {
+    if (!Number.isFinite(ms)) return '';
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '';
+    if (multiDay) {
+      return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+    }
+    return d.toLocaleTimeString([], showSeconds
+      ? { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }
+      : { hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+
+  function fmtElapsed(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return '';
+    const sec = Math.floor(ms / 1000);
+    if (sec < 60) return `+${sec}s`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `+${min}m ${sec % 60}s`;
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return `+${hr}h ${min % 60}m`;
+    const days = Math.floor(hr / 24);
+    return `+${days}d ${hr % 24}h`;
+  }
+
+  function fmtShare(part, total) {
+    if (!total || total <= 0) return '0.0%';
+    const pct = (part / total) * 100;
+    return pct >= 99.95 ? '100%' : `${pct.toFixed(1)}%`;
   }
 
   function shortId(id) {
@@ -421,6 +472,10 @@
     state.openThinking.clear();
     state.viewModes.clear();
     state.expandedHeights.clear();
+    state.breakdownScope = 'main';
+    state.modelsOpen = null;
+    state.chartPreset = 'all';
+    state.chartView = { start: 0, end: 1 };
     state.stepLimit = STEP_PAGE_SIZE;
   }
 
@@ -545,6 +600,9 @@
       panel.classList.toggle('hidden', panel.dataset.panel !== tabId);
     });
     if (scrollTop) window.scrollTo({ top: 0 });
+    if (tabId === 'overview' && state.data && scrollTop) {
+      requestAnimationFrame(() => renderChart(state.data));
+    }
   }
 
   document.querySelectorAll('#tab-bar [data-tab]').forEach((btn) => {
@@ -583,6 +641,7 @@
 
     renderHeader(d);
     renderKpis(d);
+    renderTokenBreakdown(d);
     renderChart(d);
     renderCompactions(d);
     renderSubagents(d);
@@ -653,39 +712,391 @@
     $('kpi-steps-sub').textContent = healthParts.join(' · ');
   }
 
+  function mergeModelsUsed(d) {
+    const map = new Map();
+    const add = (arr) => {
+      for (const m of arr || []) {
+        if (!m || !m.model) continue;
+        let entry = map.get(m.model);
+        if (!entry) {
+          entry = { model: m.model, steps: 0, newInput: 0, cacheRead: 0, output: 0 };
+          map.set(m.model, entry);
+        }
+        entry.steps += m.steps || 0;
+        entry.newInput += m.newInput || 0;
+        entry.cacheRead += m.cacheRead || 0;
+        entry.output += m.output || 0;
+      }
+    };
+    add(d.summary?.modelsUsed);
+    for (const sub of d.subagents || []) {
+      add(sub.modelsUsed);
+    }
+    return [...map.values()].sort((a, b) => b.steps - a.steps);
+  }
+
+  function getActiveBreakdown(d) {
+    const hasSubs = (d.subagents || []).length > 0 && d.combinedTotals;
+    const useCombined = hasSubs && state.breakdownScope === 'combined';
+    const src = useCombined ? d.combinedTotals : d.summary;
+    const cached = src.totalCacheRead || 0;
+    const fresh = src.totalNewInput || 0;
+    const out = src.totalOutput || 0;
+    const total = cached + fresh + out;
+    const lastPoint = !useCombined && d.chart?.length ? d.chart[d.chart.length - 1] : null;
+    const models = useCombined ? mergeModelsUsed(d) : (d.summary?.modelsUsed || []);
+    return { hasSubs, useCombined, cached, fresh, out, total, lastPoint, models };
+  }
+
+  function renderTokenBreakdown(d) {
+    const scopeToggle = $('breakdown-scope-toggle');
+    const body = $('token-breakdown-body');
+    const info = getActiveBreakdown(d);
+
+    if (info.hasSubs) {
+      scopeToggle.classList.remove('hidden');
+      const subCount = d.subagents.length;
+      scopeToggle.querySelectorAll('[data-breakdown-scope]').forEach((btn) => {
+        const isComb = btn.dataset.breakdownScope === 'combined';
+        if (isComb) btn.textContent = `Combined (+${subCount})`;
+        btn.classList.toggle('active', (isComb && info.useCombined) || (!isComb && !info.useCombined));
+      });
+    } else {
+      scopeToggle.classList.add('hidden');
+    }
+
+    const showLast = Boolean(info.lastPoint);
+    const lp = info.lastPoint;
+    const lastTotal = lp ? (lp.cacheReadTokens + lp.inputTokens + lp.outputTokens) : 0;
+
+    const rowsHtml = `
+      <table class="token-table">
+        <thead>
+          <tr>
+            <th>Token Type</th>
+            <th class="num">Exact Total</th>
+            <th class="num">Share</th>
+            ${showLast ? '<th class="num">Last Step</th>' : ''}
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><span class="token-type-cell"><i class="swatch swatch-cache"></i>Cached Read</span></td>
+            <td class="num" style="color:var(--ci-cache)">${fmtExact(info.cached)}</td>
+            <td class="num token-share-muted">${fmtShare(info.cached, info.total)}</td>
+            ${showLast ? `<td class="num">${fmtExact(lp.cacheReadTokens)}</td>` : ''}
+          </tr>
+          <tr>
+            <td><span class="token-type-cell"><i class="swatch swatch-new"></i>New Input</span></td>
+            <td class="num" style="color:var(--ci-new)">${fmtExact(info.fresh)}</td>
+            <td class="num token-share-muted">${fmtShare(info.fresh, info.total)}</td>
+            ${showLast ? `<td class="num">${fmtExact(lp.inputTokens)}</td>` : ''}
+          </tr>
+          <tr>
+            <td><span class="token-type-cell"><i class="swatch swatch-out"></i>Output</span></td>
+            <td class="num" style="color:var(--ci-out)">${fmtExact(info.out)}</td>
+            <td class="num token-share-muted">${fmtShare(info.out, info.total)}</td>
+            ${showLast ? `<td class="num">${fmtExact(lp.outputTokens)}</td>` : ''}
+          </tr>
+          <tr class="total-row">
+            <td><span class="token-type-cell"><i class="swatch swatch-total"></i>Total</span></td>
+            <td class="num">${fmtExact(info.total)}</td>
+            <td class="num token-share-muted">100%</td>
+            ${showLast ? `<td class="num">${fmtExact(lastTotal)}</td>` : ''}
+          </tr>
+        </tbody>
+      </table>
+    `;
+
+    let modelsHtml = '';
+    if (info.models.length > 1) {
+      const openModels = state.modelsOpen !== null ? state.modelsOpen : true;
+      const mRows = info.models.map((m) => {
+        const mTot = (m.cacheRead || 0) + (m.newInput || 0) + (m.output || 0);
+        return `
+          <tr>
+            <td class="model-name-cell" title="${esc(m.model)}">${esc(shortModel(m.model))}</td>
+            <td class="num token-share-muted">${fmtExact(m.steps)}</td>
+            <td class="num" style="color:var(--ci-cache)">${fmtExact(m.cacheRead)}</td>
+            <td class="num" style="color:var(--ci-new)">${fmtExact(m.newInput)}</td>
+            <td class="num" style="color:var(--ci-out)">${fmtExact(m.output)}</td>
+            <td class="num"><strong>${fmtExact(mTot)}</strong></td>
+          </tr>
+        `;
+      }).join('');
+      modelsHtml = `
+        <details class="model-breakdown-details" data-models-details ${openModels ? 'open' : ''}>
+          <summary>By Model (${info.models.length} models used)</summary>
+          <div class="model-table-wrap">
+            <table class="token-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th class="num">Steps</th>
+                  <th class="num">Cached</th>
+                  <th class="num">New</th>
+                  <th class="num">Out</th>
+                  <th class="num">Total</th>
+                </tr>
+              </thead>
+              <tbody>${mRows}</tbody>
+            </table>
+          </div>
+        </details>
+      `;
+    }
+
+    body.innerHTML = rowsHtml + modelsHtml;
+    const det = body.querySelector('[data-models-details]');
+    if (det) {
+      det.addEventListener('toggle', () => {
+        state.modelsOpen = det.open;
+      });
+    }
+  }
+
+  // ---------- Interactive Zoomable Timeline Chart ----------
+  function parsePointTimestamps(points) {
+    const n = points.length;
+    const ts = new Array(n);
+    let firstValid = -1;
+    let lastValid = -1;
+    for (let i = 0; i < n; i++) {
+      const t = points[i].createdAt ? Date.parse(points[i].createdAt) : NaN;
+      if (Number.isFinite(t)) {
+        ts[i] = t;
+        if (firstValid === -1) firstValid = i;
+        lastValid = i;
+      } else {
+        ts[i] = NaN;
+      }
+    }
+    if (firstValid === -1) {
+      for (let i = 0; i < n; i++) ts[i] = i * 1000;
+      return { ts, hasRealTime: false };
+    }
+    // Fill any missing timestamps by linear interpolation or clamping.
+    for (let i = 0; i < firstValid; i++) ts[i] = ts[firstValid];
+    for (let i = lastValid + 1; i < n; i++) ts[i] = ts[lastValid];
+    let prev = firstValid;
+    for (let i = firstValid + 1; i <= lastValid; i++) {
+      if (Number.isFinite(ts[i])) {
+        if (i - prev > 1) {
+          const step = (ts[i] - ts[prev]) / (i - prev);
+          for (let j = prev + 1; j < i; j++) ts[j] = ts[prev] + step * (j - prev);
+        }
+        prev = i;
+      }
+    }
+    return { ts, hasRealTime: ts[n - 1] > ts[0] };
+  }
+
+  function pointNormX(i, n, axis, ts, tMin, tSpan) {
+    if (axis === 'time' && tSpan > 0) {
+      return (ts[i] - tMin) / tSpan;
+    }
+    return (i + 0.5) / Math.max(1, n);
+  }
+
+  function compactionNormX(cp, points, n, axis, ts, tMin, tSpan) {
+    if (axis === 'time' && tSpan > 0) {
+      const ct = cp.createdAt ? Date.parse(cp.createdAt) : NaN;
+      if (Number.isFinite(ct)) {
+        return Math.max(0, Math.min(1, (ct - tMin) / tSpan));
+      }
+    }
+    let posIdx = points.findIndex((p) => p.stepIndex > cp.stepIndex);
+    if (posIdx === -1) posIdx = n;
+    if (axis === 'time' && tSpan > 0) {
+      const refIdx = Math.min(n - 1, Math.max(0, posIdx));
+      return (ts[refIdx] - tMin) / tSpan;
+    }
+    return posIdx / Math.max(1, n);
+  }
+
+  function computePresetView(d, preset) {
+    const points = d?.chart || [];
+    const n = points.length;
+    if (n <= 1 || preset === 'all') return { start: 0, end: 1 };
+
+    const { ts, hasRealTime } = parsePointTimestamps(points);
+    const axis = state.chartAxis === 'time' && hasRealTime ? 'time' : 'steps';
+    const tMin = ts[0];
+    const tSpan = Math.max(1, ts[n - 1] - tMin);
+
+    let startIdx = 0;
+    if (preset === 'last100') {
+      startIdx = Math.max(0, n - 100);
+    } else if (preset === 'last50') {
+      startIdx = Math.max(0, n - 50);
+    } else if (preset === 'sinceCompact') {
+      const cps = d.compactions || [];
+      if (cps.length > 0) {
+        const lastCp = cps[cps.length - 1];
+        const idx = points.findIndex((p) => p.stepIndex > lastCp.stepIndex);
+        startIdx = idx > 0 ? Math.max(0, idx - 2) : Math.max(0, n - 25);
+      }
+    }
+    if (startIdx <= 0) return { start: 0, end: 1 };
+
+    const start = axis === 'time'
+      ? Math.max(0, (ts[startIdx] - tMin) / tSpan - 0.01)
+      : startIdx / n;
+    return { start: Math.min(0.98, start), end: 1 };
+  }
+
+  function applyChartView(start, end, preset = 'custom') {
+    const n = state.data?.chart?.length || 1;
+    const minSpan = Math.min(1, Math.max(0.004, 6 / Math.max(6, n)));
+    let s = Number.isFinite(start) ? start : 0;
+    let e = Number.isFinite(end) ? end : 1;
+    if (e - s < minSpan) {
+      const mid = (s + e) / 2;
+      s = mid - minSpan / 2;
+      e = mid + minSpan / 2;
+    }
+    if (s < 0) { e = Math.min(1, e - s); s = 0; }
+    if (e > 1) { s = Math.max(0, s - (e - 1)); e = 1; }
+    if (s <= 0.002 && e >= 0.998) {
+      s = 0;
+      e = 1;
+      if (preset === 'custom') preset = 'all';
+    }
+    state.chartView = { start: s, end: e };
+    state.chartPreset = preset;
+    if (state.data) renderChart(state.data);
+  }
+
+  function zoomChart(factor, anchorFrac = 0.5) {
+    const { start, end } = state.chartView;
+    const span = end - start;
+    const nextSpan = Math.min(1, span * factor);
+    const anchor = start + span * anchorFrac;
+    const nextStart = anchor - nextSpan * anchorFrac;
+    const nextEnd = nextStart + nextSpan;
+    applyChartView(nextStart, nextEnd, nextSpan >= 0.998 ? 'all' : 'custom');
+  }
+
+  function visibleValue(p) {
+    let v = 0;
+    if (state.chartSeries.cache) v += p.cacheReadTokens || 0;
+    if (state.chartSeries.new) v += p.inputTokens || 0;
+    if (state.chartSeries.out) v += p.outputTokens || 0;
+    return v;
+  }
+
   function renderChart(d) {
     const svg = $('context-chart');
     const emptyEl = $('chart-empty');
+    const toolbar = $('chart-toolbar');
+    const metaStrip = $('chart-meta-strip');
+    const minimapWrap = $('minimap-wrap');
     const tooltip = $('chart-tooltip');
     const points = d.chart || [];
+    const compactions = d.compactions || [];
+
+    // Update legend & preset button UI state
+    $('chart-legend').querySelectorAll('[data-series]').forEach((btn) => {
+      const on = Boolean(state.chartSeries[btn.dataset.series]);
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', String(on));
+    });
+    const compactBtn = $('btn-preset-compact');
+    if (compactBtn) compactBtn.classList.toggle('hidden', compactions.length === 0);
 
     if (points.length === 0) {
+      chartCtx = null;
       svg.innerHTML = '';
       svg.classList.add('hidden');
+      toolbar.classList.add('hidden');
+      metaStrip.classList.add('hidden');
+      minimapWrap.classList.add('hidden');
+      tooltip.classList.add('hidden');
       emptyEl.classList.remove('hidden');
       return;
     }
 
     svg.classList.remove('hidden');
+    toolbar.classList.remove('hidden');
     emptyEl.classList.add('hidden');
 
-    const W = 520;
-    const H = 146;
-    const padL = 40;
-    const padR = 10;
-    const padT = 18;
-    const padB = 20;
+    // Sync preset window if tracking live preset
+    if (state.chartPreset !== 'custom') {
+      state.chartView = computePresetView(d, state.chartPreset);
+    }
+
+    const n = points.length;
+    const { ts, hasRealTime } = parsePointTimestamps(points);
+    const axis = state.chartAxis === 'time' && hasRealTime ? 'time' : 'steps';
+    const tMin = ts[0];
+    const tMax = ts[n - 1];
+    const tSpan = Math.max(1, tMax - tMin);
+
+    const viewStart = Math.max(0, Math.min(0.996, state.chartView.start));
+    const viewEnd = Math.max(viewStart + 0.004, Math.min(1, state.chartView.end));
+    const viewSpan = viewEnd - viewStart;
+    const isZoomed = viewSpan < 0.996;
+
+    // Update toolbar active states
+    toolbar.querySelectorAll('[data-chart-preset]').forEach((btn) => {
+      btn.classList.toggle('active', state.chartPreset === btn.dataset.chartPreset);
+    });
+    toolbar.querySelectorAll('[data-chart-axis]').forEach((btn) => {
+      btn.classList.toggle('active', state.chartAxis === btn.dataset.chartAxis);
+    });
+    $('btn-zoom-reset').classList.toggle('hidden', !isZoomed);
+    svg.classList.toggle('can-pan', isZoomed);
+
+    // Measure actual pixel width for crisp 1:1 rendering
+    const wrapW = $('chart-wrap').clientWidth || 520;
+    const W = Math.max(300, Math.round(wrapW));
+    const H = 174;
+    const padL = 44;
+    const padR = 12;
+    const padT = 24;
+    const padB = 34;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
 
-    const maxVal = Math.max(1000, ...points.map((p) => p.totalContext));
-    const n = points.length;
-    const slotW = plotW / Math.max(1, n);
-    const barW = Math.max(2, Math.min(22, slotW * 0.72));
+    // Collect visible point indices
+    const visibleIndices = [];
+    for (let i = 0; i < n; i++) {
+      const u = pointNormX(i, n, axis, ts, tMin, tSpan);
+      if (u >= viewStart - 0.002 && u <= viewEnd + 0.002) {
+        visibleIndices.push(i);
+      }
+    }
+    if (visibleIndices.length === 0) {
+      // Ensure at least nearest point is included
+      const mid = (viewStart + viewEnd) / 2;
+      let best = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < n; i++) {
+        const dist = Math.abs(pointNormX(i, n, axis, ts, tMin, tSpan) - mid);
+        if (dist < bestDist) { bestDist = dist; best = i; }
+      }
+      visibleIndices.push(best);
+    }
 
+    // Dynamic Y-axis scaling based on enabled series in the visible window
+    let maxVal = 0;
+    let visibleSwitches = 0;
+    for (const idx of visibleIndices) {
+      const v = visibleValue(points[idx]);
+      if (v > maxVal) maxVal = v;
+      if (points[idx].modelChanged) visibleSwitches++;
+    }
+    maxVal = Math.max(100, maxVal);
     const yOf = (v) => padT + plotH - (v / maxVal) * plotH;
+    const xOfNorm = (u) => padL + ((u - viewStart) / viewSpan) * plotW;
 
     const parts = [];
+
+    // Clip path for bars inside plot region
+    parts.push(
+      `<defs><clipPath id="ci-plot-clip"><rect x="${padL}" y="${padT - 2}" width="${plotW}" height="${plotH + 4}" /></clipPath></defs>`
+    );
+
     // Horizontal gridlines (0%, 50%, 100%)
     for (const frac of [0, 0.5, 1]) {
       const val = maxVal * frac;
@@ -694,105 +1105,567 @@
         `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--ci-line)" stroke-width="1" />`
       );
       parts.push(
-        `<text x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="var(--ci-fg-muted)" font-size="9.5" font-family="var(--ci-font-mono)">${esc(fmtTok(val))}</text>`
+        `<text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="var(--ci-fg-muted)" font-size="9.5" font-family="var(--ci-font-mono)">${esc(fmtTok(val))}</text>`
       );
     }
 
-    // Stacked bars
-    points.forEach((p, idx) => {
-      const cx = padL + idx * slotW + slotW / 2;
-      const x = cx - barW / 2;
+    // X-axis timeline ticks (4 to 6 clean ticks based on width)
+    const tickCount = Math.max(3, Math.min(6, Math.floor(plotW / 82) + 1));
+    const visStartMs = axis === 'time' ? (tMin + viewStart * tSpan) : ts[visibleIndices[0]];
+    const visEndMs = axis === 'time' ? (tMin + viewEnd * tSpan) : ts[visibleIndices[visibleIndices.length - 1]];
+    const visTimeSpan = Math.max(0, visEndMs - visStartMs);
+    const multiDay = new Date(visStartMs).toDateString() !== new Date(visEndMs).toDateString();
+    const showSeconds = visTimeSpan < 10 * 60 * 1000;
 
-      const hCache = (p.cacheReadTokens / maxVal) * plotH;
-      const hNew = (p.inputTokens / maxVal) * plotH;
-      const hOut = (p.outputTokens / maxVal) * plotH;
+    for (let t = 0; t < tickCount; t++) {
+      const frac = tickCount === 1 ? 0 : t / (tickCount - 1);
+      const u = viewStart + frac * viewSpan;
+      const x = padL + frac * plotW;
+      const anchor = t === 0 ? 'start' : t === tickCount - 1 ? 'end' : 'middle';
+
+      let tickMs;
+      let stepLabel = '';
+      if (axis === 'time') {
+        tickMs = tMin + u * tSpan;
+      } else {
+        const approxIdx = Math.min(n - 1, Math.max(0, Math.round(u * n - 0.5)));
+        tickMs = ts[approxIdx];
+        stepLabel = `#${points[approxIdx].stepIndex}`;
+      }
+
+      if (t > 0 && t < tickCount - 1) {
+        parts.push(
+          `<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="var(--ci-line)" stroke-width="1" stroke-dasharray="2 3" opacity="0.55" />`
+        );
+      }
+      parts.push(
+        `<line x1="${x.toFixed(1)}" y1="${padT + plotH}" x2="${x.toFixed(1)}" y2="${padT + plotH + 4}" stroke="var(--ci-line)" stroke-width="1" />`
+      );
+      const timeStr = hasRealTime ? fmtTickTime(tickMs, multiDay, showSeconds) : stepLabel;
+      parts.push(
+        `<text x="${x.toFixed(1)}" y="${(padT + plotH + 14).toFixed(1)}" text-anchor="${anchor}" fill="var(--ci-fg-2)" font-size="9.5" font-family="var(--ci-font-mono)">${esc(timeStr)}</text>`
+      );
+      if (hasRealTime && stepLabel) {
+        parts.push(
+          `<text x="${x.toFixed(1)}" y="${(padT + plotH + 25).toFixed(1)}" text-anchor="${anchor}" fill="var(--ci-fg-muted)" font-size="8.5" font-family="var(--ci-font-mono)">${esc(stepLabel)}</text>`
+        );
+      }
+    }
+
+    // Stacked bars (adaptive visual bucketing for mega-chats so bars never smear/overlap)
+    const barParts = [];
+    const maxCols = Math.max(40, Math.floor(plotW / 2.4));
+    const useBucketing = visibleIndices.length > maxCols;
+    const renderItems = [];
+
+    if (!useBucketing) {
+      const visCount = Math.max(1, visibleIndices.length);
+      const rawSlot = axis === 'steps'
+        ? plotW / Math.max(1, n * viewSpan)
+        : plotW / Math.max(1, visCount);
+      const barW = Math.max(1.5, Math.min(24, rawSlot * 0.78));
+      for (const idx of visibleIndices) {
+        const p = points[idx];
+        const cx = xOfNorm(pointNormX(idx, n, axis, ts, tMin, tSpan));
+        renderItems.push({ cx, barW, p });
+      }
+    } else {
+      const bucketCount = maxCols;
+      const buckets = new Array(bucketCount).fill(null);
+      for (const idx of visibleIndices) {
+        const u = pointNormX(idx, n, axis, ts, tMin, tSpan);
+        const rel = (u - viewStart) / viewSpan;
+        const b = Math.min(bucketCount - 1, Math.max(0, Math.floor(rel * bucketCount)));
+        const p = points[idx];
+        const val = visibleValue(p);
+        if (!buckets[b] || val >= buckets[b].val) {
+          buckets[b] = { p, val };
+        }
+      }
+      const colW = plotW / bucketCount;
+      const barW = Math.max(1.4, colW * 0.86);
+      for (let b = 0; b < bucketCount; b++) {
+        if (!buckets[b]) continue;
+        const cx = padL + (b + 0.5) * colW;
+        renderItems.push({ cx, barW, p: buckets[b].p });
+      }
+    }
+
+    const showCache = state.chartSeries.cache;
+    const showNew = state.chartSeries.new;
+    const showOut = state.chartSeries.out;
+
+    for (const { cx, barW, p } of renderItems) {
+      const x = cx - barW / 2;
+      const hCache = showCache ? ((p.cacheReadTokens || 0) / maxVal) * plotH : 0;
+      const hNew = showNew ? ((p.inputTokens || 0) / maxVal) * plotH : 0;
+      const hOut = showOut ? ((p.outputTokens || 0) / maxVal) * plotH : 0;
 
       const yCache = padT + plotH - hCache;
       const yNew = yCache - hNew;
       const yOut = yNew - hOut;
 
-      if (hCache > 0.4) {
-        parts.push(`<rect x="${x.toFixed(1)}" y="${yCache.toFixed(1)}" width="${barW.toFixed(1)}" height="${hCache.toFixed(1)}" fill="var(--ci-cache)" rx="1" />`);
+      if (hCache > 0.35) {
+        barParts.push(`<rect x="${x.toFixed(1)}" y="${yCache.toFixed(1)}" width="${barW.toFixed(1)}" height="${hCache.toFixed(1)}" fill="var(--ci-cache)" rx="${barW >= 4 ? 1 : 0}" />`);
       }
-      if (hNew > 0.4) {
-        parts.push(`<rect x="${x.toFixed(1)}" y="${yNew.toFixed(1)}" width="${barW.toFixed(1)}" height="${hNew.toFixed(1)}" fill="var(--ci-new)" rx="1" />`);
+      if (hNew > 0.35) {
+        barParts.push(`<rect x="${x.toFixed(1)}" y="${yNew.toFixed(1)}" width="${barW.toFixed(1)}" height="${hNew.toFixed(1)}" fill="var(--ci-new)" rx="${barW >= 4 ? 1 : 0}" />`);
       }
-      if (hOut > 0.4) {
-        parts.push(`<rect x="${x.toFixed(1)}" y="${yOut.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOut.toFixed(1)}" fill="var(--ci-out)" rx="1" />`);
+      if (hOut > 0.35) {
+        barParts.push(`<rect x="${x.toFixed(1)}" y="${yOut.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOut.toFixed(1)}" fill="var(--ci-out)" rx="${barW >= 4 ? 1 : 0}" />`);
       }
+    }
+    parts.push(`<g clip-path="url(#ci-plot-clip)">${barParts.join('')}</g>`);
 
-      if (p.modelChanged) {
-        parts.push(`<polygon points="${cx.toFixed(1)},${(padT - 8)} ${(cx + 3.5).toFixed(1)},${(padT - 4.5)} ${cx.toFixed(1)},${(padT - 1)} ${(cx - 3.5).toFixed(1)},${(padT - 4.5)}" fill="var(--ci-out)" />`);
+    // Model-switch markers: only render along baseline when sparse (<= 16 visible) so they never clutter mega-chats
+    if (visibleSwitches > 0 && visibleSwitches <= 16) {
+      const baseY = padT + plotH - 3;
+      for (const idx of visibleIndices) {
+        if (!points[idx].modelChanged) continue;
+        const cx = xOfNorm(pointNormX(idx, n, axis, ts, tMin, tSpan));
+        if (cx < padL || cx > W - padR) continue;
+        parts.push(
+          `<polygon points="${cx.toFixed(1)},${(baseY - 4).toFixed(1)} ${(cx + 3.2).toFixed(1)},${baseY.toFixed(1)} ${cx.toFixed(1)},${(baseY + 4).toFixed(1)} ${(cx - 3.2).toFixed(1)},${baseY.toFixed(1)}" fill="var(--ci-out)" stroke="var(--ci-surface)" stroke-width="0.8" />`
+        );
       }
+    }
 
-      // Hit target
+    // Compaction markers with smart collision avoidance on top labels
+    if (state.chartSeries.cp) {
+      let lastLabelX = [-999, -999];
+      compactions.forEach((cp) => {
+        const u = compactionNormX(cp, points, n, axis, ts, tMin, tSpan);
+        if (u < viewStart || u > viewEnd) return;
+        const x = xOfNorm(u);
+        const label = cp.savedTokens != null && cp.savedTokens > 0 ? `-${fmtTok(cp.savedTokens)}` : 'compact';
+        parts.push(
+          `<line x1="${x.toFixed(1)}" y1="${padT - 3}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="var(--ci-cp)" stroke-width="1.5" stroke-dasharray="3 2" />`
+        );
+        const lx = Math.min(W - padR - 18, Math.max(padL + 18, x));
+        let row = -1;
+        if (lx - lastLabelX[0] >= 44) row = 0;
+        else if (lx - lastLabelX[1] >= 44) row = 1;
+        if (row !== -1) {
+          lastLabelX[row] = lx;
+          const ly = row === 0 ? padT - 13 : padT - 4;
+          parts.push(
+            `<text x="${lx.toFixed(1)}" y="${ly}" text-anchor="middle" fill="var(--ci-cp)" font-size="9" font-weight="600" font-family="var(--ci-font-mono)">${esc(label)}</text>`
+          );
+        }
+      });
+    }
+
+    // Crosshair group (updated dynamically on pointermove)
+    parts.push(
+      `<g id="ci-crosshair" class="hidden" pointer-events="none">` +
+      `<line id="ci-crosshair-line" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--ci-fg-muted)" stroke-width="1" stroke-dasharray="2 2" />` +
+      `<circle id="ci-crosshair-dot" cx="0" cy="0" r="3.5" fill="var(--ci-primary)" stroke="var(--ci-surface)" stroke-width="1.5" />` +
+      `</g>`
+    );
+
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.innerHTML = parts.join('');
+
+    // Meta strip (visible slice summary + model-switch notice when dense)
+    const firstP = points[visibleIndices[0]];
+    const lastP = points[visibleIndices[visibleIndices.length - 1]];
+    const rangeLeft = `Showing ${visibleIndices.length} of ${n} model steps (#${firstP.stepIndex}–#${lastP.stepIndex})`;
+    const rangeRightParts = [];
+    if (hasRealTime) {
+      rangeRightParts.push(`${fmtTickTime(visStartMs, multiDay, false)} → ${fmtTickTime(visEndMs, multiDay, false)}`);
+    }
+    if (visibleSwitches > 16) {
+      rangeRightParts.push(`${visibleSwitches} model switches`);
+    }
+    metaStrip.innerHTML = `<span>${esc(rangeLeft)}</span><span>${esc(rangeRightParts.join(' · '))}</span>`;
+    metaStrip.classList.remove('hidden');
+
+    chartCtx = {
+      W, H, padL, padR, padT, padB, plotW, plotH,
+      viewStart, viewEnd, viewSpan, axis,
+      points, n, ts, hasRealTime, tMin, tSpan,
+      visibleIndices, maxVal,
+    };
+
+    renderMinimap(d, chartCtx);
+  }
+
+  function renderMinimap(d, ctx) {
+    const wrap = $('minimap-wrap');
+    const svg = $('minimap-chart');
+    const win = $('minimap-window');
+    const showMinimap = ctx.n > 60 || ctx.viewSpan < 0.996;
+
+    if (!showMinimap) {
+      wrap.classList.add('hidden');
+      return;
+    }
+    wrap.classList.remove('hidden');
+
+    const W = Math.max(260, Math.round(wrap.clientWidth || ctx.W));
+    const H = 30;
+    const { points, n, axis, ts, tMin, tSpan } = ctx;
+
+    let fullMax = 100;
+    for (let i = 0; i < n; i++) {
+      const v = visibleValue(points[i]);
+      if (v > fullMax) fullMax = v;
+    }
+
+    // Build compact polyline path (max ~160 vertices for speed)
+    const stride = Math.max(1, Math.floor(n / 160));
+    const coords = [];
+    for (let i = 0; i < n; i += stride) {
+      let peakIdx = i;
+      let peakVal = visibleValue(points[i]);
+      for (let j = i + 1; j < Math.min(n, i + stride); j++) {
+        const v = visibleValue(points[j]);
+        if (v > peakVal) { peakVal = v; peakIdx = j; }
+      }
+      const x = pointNormX(peakIdx, n, axis, ts, tMin, tSpan) * W;
+      const y = H - 2 - (peakVal / fullMax) * (H - 5);
+      coords.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    }
+    if (n > 1) {
+      const xLast = pointNormX(n - 1, n, axis, ts, tMin, tSpan) * W;
+      const yLast = H - 2 - (visibleValue(points[n - 1]) / fullMax) * (H - 5);
+      coords.push(`${xLast.toFixed(1)},${yLast.toFixed(1)}`);
+    }
+
+    const parts = [];
+    if (coords.length > 0) {
+      const firstX = coords[0].split(',')[0];
+      const lastX = coords[coords.length - 1].split(',')[0];
       parts.push(
-        `<rect class="chart-bar-hit" data-idx="${idx}" x="${(padL + idx * slotW).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" />`
-      );
-    });
-
-    // Compaction markers positioned between surrounding model steps
-    (d.compactions || []).forEach((cp) => {
-      let posIdx = points.findIndex((p) => p.stepIndex > cp.stepIndex);
-      if (posIdx === -1) posIdx = points.length;
-      const x = padL + posIdx * slotW;
-      const label = cp.savedTokens != null && cp.savedTokens > 0 ? `-${fmtTok(cp.savedTokens)}` : 'compact';
-      parts.push(
-        `<line x1="${x.toFixed(1)}" y1="${padT - 4}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="var(--ci-cp)" stroke-width="1.5" stroke-dasharray="3 2" />`
+        `<polygon points="${firstX},${H} ${coords.join(' ')} ${lastX},${H}" fill="var(--ci-cache-soft)" />`
       );
       parts.push(
-        `<text x="${Math.min(W - padR - 2, Math.max(padL + 20, x)).toFixed(1)}" y="${padT - 6}" text-anchor="middle" fill="var(--ci-cp)" font-size="9" font-weight="600" font-family="var(--ci-font-mono)">${esc(label)}</text>`
+        `<polyline points="${coords.join(' ')}" fill="none" stroke="var(--ci-cache)" stroke-width="1.2" />`
       );
-    });
+    }
 
-    // X-axis first/last step labels
-    const firstStep = points[0].stepIndex;
-    const lastStep = points[points.length - 1].stepIndex;
-    parts.push(`<text x="${padL}" y="${H - 4}" fill="var(--ci-fg-muted)" font-size="9.5" font-family="var(--ci-font-mono)">#${firstStep}</text>`);
-    if (points.length > 1) {
-      parts.push(`<text x="${W - padR}" y="${H - 4}" text-anchor="end" fill="var(--ci-fg-muted)" font-size="9.5" font-family="var(--ci-font-mono)">#${lastStep}</text>`);
+    if (state.chartSeries.cp) {
+      for (const cp of d.compactions || []) {
+        const u = compactionNormX(cp, points, n, axis, ts, tMin, tSpan);
+        const x = u * W;
+        parts.push(`<line x1="${x.toFixed(1)}" y1="0" x2="${x.toFixed(1)}" y2="${H}" stroke="var(--ci-cp)" stroke-width="1" opacity="0.8" />`);
+      }
     }
 
     svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
     svg.innerHTML = parts.join('');
 
-    // Wire hover tooltip + click-to-jump
-    svg.querySelectorAll('.chart-bar-hit').forEach((el) => {
-      el.addEventListener('mouseenter', (ev) => {
-        const idx = Number(el.dataset.idx);
-        const p = points[idx];
-        if (!p) return;
-        tooltip.innerHTML = `
-          <div class="tt-title">Step #${p.stepIndex} · ${esc(shortModel(p.model))}</div>
-          <div class="tt-row"><span>Total context</span><strong>${fmtExact(p.totalContext)}</strong></div>
-          <div class="tt-row"><span style="color:var(--ci-cache)">Cached read</span><span>${fmtExact(p.cacheReadTokens)}</span></div>
-          <div class="tt-row"><span style="color:var(--ci-new)">New input</span><span>${fmtExact(p.inputTokens)}</span></div>
-          <div class="tt-row"><span style="color:var(--ci-out)">Output</span><span>${fmtExact(p.outputTokens)}</span></div>
-          <div class="tt-row"><span>Cache hit</span><span>${fmtPct(p.cacheHitRate)}</span></div>
-          ${p.toolCount ? `<div class="tt-row"><span>Tool calls</span><span>${p.toolCount}</span></div>` : ''}
-        `;
-        tooltip.classList.remove('hidden');
-        positionTooltip(ev);
-      });
-      el.addEventListener('mousemove', positionTooltip);
-      el.addEventListener('mouseleave', () => tooltip.classList.add('hidden'));
-      el.addEventListener('click', () => {
-        const idx = Number(el.dataset.idx);
-        const p = points[idx];
-        if (p) jumpToStep(p.stepIndex);
+    const leftPct = ctx.viewStart * 100;
+    const widthPct = Math.max(1.5, ctx.viewSpan * 100);
+    win.style.left = `${Math.min(100 - widthPct, leftPct).toFixed(3)}%`;
+    win.style.width = `${widthPct.toFixed(3)}%`;
+  }
+
+  function findNearestChartPoint(svgX) {
+    const ctx = chartCtx;
+    if (!ctx || !ctx.visibleIndices.length) return null;
+    const uTarget = ctx.viewStart + ((svgX - ctx.padL) / ctx.plotW) * ctx.viewSpan;
+    let bestIdx = ctx.visibleIndices[0];
+    let bestDist = Infinity;
+    for (const idx of ctx.visibleIndices) {
+      const u = pointNormX(idx, ctx.n, ctx.axis, ctx.ts, ctx.tMin, ctx.tSpan);
+      const d = Math.abs(u - uTarget);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = idx;
+      }
+    }
+    return bestIdx;
+  }
+
+  function showChartTooltipFor(idx, clientX, clientY) {
+    const ctx = chartCtx;
+    const tooltip = $('chart-tooltip');
+    if (!ctx || idx == null) {
+      tooltip.classList.add('hidden');
+      return;
+    }
+    const p = ctx.points[idx];
+    const u = pointNormX(idx, ctx.n, ctx.axis, ctx.ts, ctx.tMin, ctx.tSpan);
+    const x = ctx.padL + ((u - ctx.viewStart) / ctx.viewSpan) * ctx.plotW;
+    const y = ctx.padT + ctx.plotH - (visibleValue(p) / ctx.maxVal) * ctx.plotH;
+
+    const ch = $('ci-crosshair');
+    const chLine = $('ci-crosshair-line');
+    const chDot = $('ci-crosshair-dot');
+    if (ch && chLine && chDot) {
+      ch.classList.remove('hidden');
+      chLine.setAttribute('x1', x.toFixed(1));
+      chLine.setAttribute('x2', x.toFixed(1));
+      chDot.setAttribute('cx', x.toFixed(1));
+      chDot.setAttribute('cy', y.toFixed(1));
+    }
+
+    const timeLine = ctx.hasRealTime
+      ? `${fmtDateTime(p.createdAt)} (${fmtElapsed(ctx.ts[idx] - ctx.tMin)})`
+      : '';
+
+    tooltip.innerHTML = `
+      <div class="tt-title">Step #${p.stepIndex} · ${esc(shortModel(p.model))}</div>
+      ${timeLine ? `<div class="tt-sub">${esc(timeLine)}</div>` : ''}
+      <div class="tt-row"><span>Total context</span><strong>${fmtExact(p.totalContext)}</strong></div>
+      <div class="tt-row"><span style="color:var(--ci-cache)">Cached read</span><span>${fmtExact(p.cacheReadTokens)}</span></div>
+      <div class="tt-row"><span style="color:var(--ci-new)">New input</span><span>${fmtExact(p.inputTokens)}</span></div>
+      <div class="tt-row"><span style="color:var(--ci-out)">Output</span><span>${fmtExact(p.outputTokens)}</span></div>
+      <div class="tt-row"><span>Cache hit</span><span>${fmtPct(p.cacheHitRate)}</span></div>
+      ${p.toolCount ? `<div class="tt-row"><span>Tool calls</span><span>${p.toolCount}</span></div>` : ''}
+    `;
+    tooltip.classList.remove('hidden');
+
+    const rect = $('chart-wrap').getBoundingClientRect();
+    const rx = clientX - rect.left;
+    const ry = clientY - rect.top;
+    const ttW = tooltip.offsetWidth || 190;
+    const left = rx + 12 + ttW > rect.width ? Math.max(4, rx - ttW - 10) : rx + 12;
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = `${Math.max(0, ry - 20)}px`;
+  }
+
+  function hideChartHover() {
+    $('chart-tooltip').classList.add('hidden');
+    const ch = $('ci-crosshair');
+    if (ch) ch.classList.add('hidden');
+  }
+
+  // Bind chart & breakdown controls once
+  (function initOverviewControls() {
+    // Breakdown scope toggle
+    $('breakdown-scope-toggle').querySelectorAll('[data-breakdown-scope]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.breakdownScope = btn.dataset.breakdownScope;
+        if (state.data) renderTokenBreakdown(state.data);
       });
     });
 
-    function positionTooltip(ev) {
-      const rect = $('chart-wrap').getBoundingClientRect();
-      const x = ev.clientX - rect.left;
-      const y = ev.clientY - rect.top;
-      const ttW = tooltip.offsetWidth || 180;
-      const left = x + 12 + ttW > rect.width ? Math.max(4, x - ttW - 10) : x + 12;
-      tooltip.style.left = `${left}px`;
-      tooltip.style.top = `${Math.max(0, y - 20)}px`;
+    // Copy exact tokens
+    $('btn-copy-tokens').addEventListener('click', async () => {
+      if (!state.data) return;
+      const info = getActiveBreakdown(state.data);
+      const label = info.useCombined ? 'Combined (Main + Subagents)' : 'Main Conversation';
+      const lines = [
+        `Chat Inspector — Exact Token Breakdown (${label})`,
+        `Cached Read: ${fmtExact(info.cached)} (${fmtShare(info.cached, info.total)})`,
+        `New Input:   ${fmtExact(info.fresh)} (${fmtShare(info.fresh, info.total)})`,
+        `Output:      ${fmtExact(info.out)} (${fmtShare(info.out, info.total)})`,
+        `Total:       ${fmtExact(info.total)}`,
+      ];
+      const btn = $('btn-copy-tokens');
+      try {
+        await navigator.clipboard.writeText(lines.join('\n'));
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+      } catch {
+        btn.textContent = 'Failed';
+      }
+    });
+
+    // Legend series toggles
+    $('chart-legend').querySelectorAll('[data-series]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.series;
+        state.chartSeries[key] = !state.chartSeries[key];
+        // Keep at least one token bar series visible if all three were turned off
+        if (!state.chartSeries.cache && !state.chartSeries.new && !state.chartSeries.out) {
+          state.chartSeries[key] = true;
+        }
+        if (state.data) renderChart(state.data);
+      });
+    });
+
+    // Range presets
+    $('chart-toolbar').querySelectorAll('[data-chart-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = btn.dataset.chartPreset;
+        state.chartPreset = preset;
+        if (state.data) {
+          state.chartView = computePresetView(state.data, preset);
+          renderChart(state.data);
+        }
+      });
+    });
+
+    // Axis mode toggle (Steps | Time)
+    $('chart-toolbar').querySelectorAll('[data-chart-axis]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextAxis = btn.dataset.chartAxis;
+        if (state.chartAxis === nextAxis) return;
+        state.chartAxis = nextAxis;
+        if (state.data) {
+          if (state.chartPreset !== 'custom') {
+            state.chartView = computePresetView(state.data, state.chartPreset);
+          } else {
+            state.chartPreset = 'all';
+            state.chartView = { start: 0, end: 1 };
+          }
+          renderChart(state.data);
+        }
+      });
+    });
+
+    // Zoom buttons
+    $('btn-zoom-in').addEventListener('click', () => zoomChart(0.6, 0.5));
+    $('btn-zoom-out').addEventListener('click', () => zoomChart(1 / 0.6, 0.5));
+    $('btn-zoom-reset').addEventListener('click', () => applyChartView(0, 1, 'all'));
+
+    // Main SVG pointer pan + hover crosshair + click-to-jump + wheel zoom
+    const svg = $('context-chart');
+    let panState = null;
+
+    svg.addEventListener('wheel', (ev) => {
+      if (!chartCtx) return;
+      const zoomingIn = ev.deltaY < 0;
+      const isZoomed = chartCtx.viewSpan < 0.996;
+      // Only intercept wheel when zooming in or already zoomed in (so page scrolling at 1x works freely)
+      if (!zoomingIn && !isZoomed) return;
+      ev.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      const svgX = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * chartCtx.W;
+      const anchor = Math.max(0, Math.min(1, (svgX - chartCtx.padL) / chartCtx.plotW));
+      const factor = zoomingIn ? 0.78 : 1 / 0.78;
+      zoomChart(factor, anchor);
+    }, { passive: false });
+
+    svg.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0 || !chartCtx) return;
+      panState = {
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        moved: false,
+        viewStart: chartCtx.viewStart,
+        viewEnd: chartCtx.viewEnd,
+        viewSpan: chartCtx.viewSpan,
+      };
+      if (chartCtx.viewSpan < 0.996) {
+        svg.setPointerCapture(ev.pointerId);
+      }
+    });
+
+    svg.addEventListener('pointermove', (ev) => {
+      if (!chartCtx) return;
+      const rect = svg.getBoundingClientRect();
+      if (panState && panState.viewSpan < 0.996) {
+        const dx = ev.clientX - panState.startX;
+        if (Math.abs(dx) > 4) {
+          panState.moved = true;
+          svg.classList.add('panning');
+          hideChartHover();
+          const deltaNorm = -(dx / Math.max(1, rect.width * (chartCtx.plotW / chartCtx.W))) * panState.viewSpan;
+          let s = panState.viewStart + deltaNorm;
+          let e = panState.viewEnd + deltaNorm;
+          if (s < 0) { e -= s; s = 0; }
+          if (e > 1) { s -= (e - 1); e = 1; }
+          applyChartView(s, e, 'custom');
+          return;
+        }
+      }
+      const svgX = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * chartCtx.W;
+      if (svgX < chartCtx.padL - 4 || svgX > chartCtx.W - chartCtx.padR + 4) {
+        hideChartHover();
+        return;
+      }
+      const idx = findNearestChartPoint(svgX);
+      showChartTooltipFor(idx, ev.clientX, ev.clientY);
+    });
+
+    svg.addEventListener('pointerup', (ev) => {
+      if (!panState) return;
+      const wasMoved = panState.moved;
+      if (svg.hasPointerCapture(ev.pointerId)) {
+        svg.releasePointerCapture(ev.pointerId);
+      }
+      svg.classList.remove('panning');
+      panState = null;
+
+      if (!wasMoved && chartCtx) {
+        const rect = svg.getBoundingClientRect();
+        const svgX = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * chartCtx.W;
+        if (svgX >= chartCtx.padL - 4 && svgX <= chartCtx.W - chartCtx.padR + 4) {
+          const idx = findNearestChartPoint(svgX);
+          const p = idx != null ? chartCtx.points[idx] : null;
+          if (p) jumpToStep(p.stepIndex);
+        }
+      }
+    });
+
+    svg.addEventListener('pointerleave', () => {
+      if (!panState || !panState.moved) hideChartHover();
+    });
+
+    // Minimap scrubber drag / resize / click-to-center
+    const minimapWrap = $('minimap-wrap');
+    const minimapWin = $('minimap-window');
+    let miniDrag = null;
+
+    minimapWrap.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0 || !chartCtx) return;
+      const rect = minimapWrap.getBoundingClientRect();
+      const handle = ev.target?.dataset?.handle;
+      const inWin = ev.target === minimapWin || Boolean(handle);
+
+      if (!inWin) {
+        const clickNorm = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+        const half = chartCtx.viewSpan / 2;
+        applyChartView(clickNorm - half, clickNorm + half, chartCtx.viewSpan >= 0.996 ? 'all' : 'custom');
+        return;
+      }
+
+      miniDrag = {
+        mode: handle || 'move',
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        width: Math.max(1, rect.width),
+        origStart: chartCtx.viewStart,
+        origEnd: chartCtx.viewEnd,
+      };
+      minimapWin.classList.add('dragging');
+      minimapWrap.setPointerCapture(ev.pointerId);
+    });
+
+    minimapWrap.addEventListener('pointermove', (ev) => {
+      if (!miniDrag) return;
+      const dNorm = (ev.clientX - miniDrag.startX) / miniDrag.width;
+      if (miniDrag.mode === 'move') {
+        const span = miniDrag.origEnd - miniDrag.origStart;
+        let s = miniDrag.origStart + dNorm;
+        let e = s + span;
+        if (s < 0) { s = 0; e = span; }
+        if (e > 1) { e = 1; s = 1 - span; }
+        applyChartView(s, e, 'custom');
+      } else if (miniDrag.mode === 'left') {
+        applyChartView(Math.min(miniDrag.origEnd - 0.01, miniDrag.origStart + dNorm), miniDrag.origEnd, 'custom');
+      } else if (miniDrag.mode === 'right') {
+        applyChartView(miniDrag.origStart, Math.max(miniDrag.origStart + 0.01, miniDrag.origEnd + dNorm), 'custom');
+      }
+    });
+
+    const endMiniDrag = (ev) => {
+      if (!miniDrag) return;
+      if (minimapWrap.hasPointerCapture(ev.pointerId)) {
+        minimapWrap.releasePointerCapture(ev.pointerId);
+      }
+      minimapWin.classList.remove('dragging');
+      miniDrag = null;
+    };
+    minimapWrap.addEventListener('pointerup', endMiniDrag);
+    minimapWrap.addEventListener('pointercancel', endMiniDrag);
+
+    // Responsive re-render on side-pane width changes
+    if (typeof ResizeObserver === 'function') {
+      let lastW = 0;
+      new ResizeObserver(() => {
+        const w = $('chart-wrap').clientWidth || 0;
+        if (w > 0 && Math.abs(w - lastW) >= 4) {
+          lastW = w;
+          if (state.data && state.activeTab === 'overview') renderChart(state.data);
+        }
+      }).observe($('chart-wrap'));
     }
-  }
+  })();
 
   function renderCompactions(d) {
     const cps = d.compactions || [];
