@@ -625,6 +625,140 @@ html, body {
   line-height: 1;
 }
 
+/* USD Rate Card Editor & Cost Callouts */
+.rates-panel {
+  margin-bottom: 8px;
+  padding: 8px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--ci-line);
+  background: var(--ci-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.rates-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rates-panel-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ci-fg);
+}
+
+.rates-hint {
+  font-size: 10.5px;
+  color: var(--ci-fg-muted);
+}
+
+.rates-grid {
+  display: grid;
+  grid-template-columns: minmax(90px, 1fr) repeat(3, minmax(54px, 72px)) auto;
+  gap: 5px 6px;
+  align-items: center;
+  font-size: 11px;
+}
+
+.rates-grid-hdr {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ci-fg-muted);
+}
+
+.rates-grid-hdr.num {
+  text-align: right;
+}
+
+.rate-model-label {
+  font-family: var(--ci-font-mono);
+  font-size: 10.5px;
+  color: var(--ci-fg-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rate-input {
+  width: 100%;
+  padding: 3px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--ci-line);
+  background: var(--ci-surface);
+  color: var(--ci-fg);
+  font-family: var(--ci-font-mono);
+  font-size: 11px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.rate-input:focus {
+  outline: 2px solid var(--ci-primary);
+  outline-offset: -1px;
+}
+
+.rates-fallback-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--ci-line);
+  font-size: 11px;
+}
+
+.rates-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ci-fg-2);
+  cursor: pointer;
+}
+
+.usd-savings-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--ci-cache-soft);
+  color: var(--ci-cache);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.usd-unconfigured-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--ci-code-bg);
+  color: var(--ci-fg-muted);
+  font-size: 11px;
+}
+
+.usd-val {
+  font-family: var(--ci-font-mono);
+  color: var(--ci-fg);
+}
+
+.usd-val.muted {
+  color: var(--ci-fg-muted);
+}
+
 .card-header {
   display: flex;
   flex-wrap: wrap;

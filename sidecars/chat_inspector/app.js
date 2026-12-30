@@ -31,6 +31,8 @@
     modelsOpen: null, // null = auto (open if >= 1 model), or boolean
     selectedModels: new Set(), // empty = all models
     showUndone: false,
+    ratesOpen: false,
+    usdRates: null, // loaded from localStorage: { useFallback, fallback: { cache, new, out }, models: { [key]: { cache, new, out } } }
     chartAxis: 'steps', // 'steps' | 'time'
     chartPreset: 'all', // 'all' | 'last100' | 'last50' | 'sinceCompact' | 'custom'
     chartView: { start: 0, end: 1 },
@@ -145,6 +147,163 @@
     if (!total || total <= 0) return '0.0%';
     const pct = (part / total) * 100;
     return pct >= 99.95 ? '100%' : `${pct.toFixed(1)}%`;
+  }
+
+  // ---------- Model-Agnostic USD Rate Card (localStorage) ----------
+  const USD_RATES_STORAGE_KEY = 'chatInspector.usdRates.v1';
+
+  function parseRateNum(v) {
+    if (v === '' || v === null || v === undefined) return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
+  function isValidRateEntry(r) {
+    if (!r || typeof r !== 'object') return false;
+    return parseRateNum(r.cache) !== null || parseRateNum(r.new) !== null || parseRateNum(r.out) !== null;
+  }
+
+  function loadUsdRates() {
+    const empty = { useFallback: false, fallback: { cache: null, new: null, out: null }, models: {} };
+    try {
+      const raw = localStorage.getItem(USD_RATES_STORAGE_KEY);
+      if (!raw) return empty;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return empty;
+      const models = {};
+      if (parsed.models && typeof parsed.models === 'object') {
+        for (const [k, v] of Object.entries(parsed.models)) {
+          if (typeof k === 'string' && k.trim() && isValidRateEntry(v)) {
+            models[k.trim()] = {
+              cache: parseRateNum(v.cache),
+              new: parseRateNum(v.new),
+              out: parseRateNum(v.out),
+            };
+          }
+        }
+      }
+      return {
+        useFallback: Boolean(parsed.useFallback),
+        fallback: {
+          cache: parseRateNum(parsed.fallback?.cache),
+          new: parseRateNum(parsed.fallback?.new),
+          out: parseRateNum(parsed.fallback?.out),
+        },
+        models,
+      };
+    } catch {
+      return empty;
+    }
+  }
+
+  function saveUsdRates() {
+    try {
+      localStorage.setItem(USD_RATES_STORAGE_KEY, JSON.stringify(state.usdRates));
+    } catch {
+      // Ignore storage restrictions in sandboxed environments; in-memory state still works.
+    }
+  }
+
+  state.usdRates = loadUsdRates();
+
+  // Purely structural family normalization (zero hardcoded model names):
+  // strips trailing effort/tier tags like -high, -xhigh, -medium, -low, -thinking, -tiered.
+  function modelRateKey(model) {
+    let k = String(model || '').trim();
+    const suffixRe = /[-_](?:xhigh|extra|high|medium|med|low|minimal|thinking|tiered)$/i;
+    let guard = 0;
+    while (suffixRe.test(k) && guard++ < 4) {
+      k = k.replace(suffixRe, '');
+    }
+    return k || String(model || '').trim();
+  }
+
+  function resolveModelRate(model) {
+    if (!state.usdRates) return null;
+    if (model) {
+      const exact = state.usdRates.models[model];
+      if (isValidRateEntry(exact)) return exact;
+      const family = modelRateKey(model);
+      const byFam = state.usdRates.models[family];
+      if (isValidRateEntry(byFam)) return byFam;
+    }
+    if (state.usdRates.useFallback && isValidRateEntry(state.usdRates.fallback)) {
+      return state.usdRates.fallback;
+    }
+    return null;
+  }
+
+  function estimateTokensUsd(model, cacheRead, newInput, output) {
+    const rate = resolveModelRate(model);
+    if (!rate) return null;
+    const rCache = rate.cache ?? 0;
+    const rNew = rate.new ?? 0;
+    const rOut = rate.out ?? 0;
+    const cacheUsd = ((cacheRead || 0) / 1_000_000) * rCache;
+    const newUsd = ((newInput || 0) / 1_000_000) * rNew;
+    const outUsd = ((output || 0) / 1_000_000) * rOut;
+    const totalUsd = cacheUsd + newUsd + outUsd;
+    const savedUsd = rNew > rCache ? ((cacheRead || 0) / 1_000_000) * (rNew - rCache) : 0;
+    return { cacheUsd, newUsd, outUsd, totalUsd, savedUsd };
+  }
+
+  function fmtUsd(val) {
+    if (val == null || !Number.isFinite(val)) return '—';
+    if (val === 0) return '$0.00';
+    if (val < 0.0001) return '<$0.0001';
+    if (val < 0.01) return `$${val.toFixed(4)}`;
+    if (val < 1) return `$${val.toFixed(3)}`;
+    return `$${val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+
+  function computeModelsUsdSummary(models, filterSet = null) {
+    let cacheUsd = 0;
+    let newUsd = 0;
+    let outUsd = 0;
+    let totalUsd = 0;
+    let savedUsd = 0;
+    let pricedModels = 0;
+    let consideredModels = 0;
+    let pricedTokens = 0;
+    let consideredTokens = 0;
+    const unpricedFamilies = new Set();
+    const perModel = new Map();
+
+    for (const m of models || []) {
+      const est = estimateTokensUsd(m.model, m.cacheRead, m.newInput, m.output);
+      perModel.set(m.model, est);
+      if (filterSet && filterSet.size > 0 && !filterSet.has(m.model)) continue;
+      const mTok = (m.cacheRead || 0) + (m.newInput || 0) + (m.output || 0);
+      consideredModels++;
+      consideredTokens += mTok;
+      if (est) {
+        pricedModels++;
+        pricedTokens += mTok;
+        cacheUsd += est.cacheUsd;
+        newUsd += est.newUsd;
+        outUsd += est.outUsd;
+        totalUsd += est.totalUsd;
+        savedUsd += est.savedUsd;
+      } else if (m.model) {
+        unpricedFamilies.add(modelRateKey(m.model));
+      }
+    }
+
+    return {
+      hasAnyPriced: pricedModels > 0,
+      isPartial: pricedModels > 0 && pricedModels < consideredModels,
+      pricedModels,
+      consideredModels,
+      pricedTokens,
+      consideredTokens,
+      unpricedFamilies: [...unpricedFamilies],
+      cacheUsd,
+      newUsd,
+      outUsd,
+      totalUsd,
+      savedUsd,
+      perModel,
+    };
   }
 
   function shortId(id) {
@@ -1049,10 +1208,28 @@
     const showLast = Boolean(info.lastPoint);
     const lp = info.lastPoint;
     const lastTotal = lp ? (lp.cacheReadTokens + lp.inputTokens + lp.outputTokens) : 0;
+    const activeFilter = info.filtered ? state.selectedModels : null;
+    const usd = computeModelsUsdSummary(info.models, activeFilter);
+    const showUsdCol = usd.hasAnyPriced;
+    const lastUsd = lp ? estimateTokensUsd(lp.model, lp.cacheReadTokens, lp.inputTokens, lp.outputTokens) : null;
+
+    const ratesBtn = $('btn-usd-rates');
+    if (ratesBtn) {
+      ratesBtn.classList.toggle('active', state.ratesOpen);
+      ratesBtn.setAttribute('aria-expanded', String(state.ratesOpen));
+      ratesBtn.textContent = showUsdCol
+        ? `$ Rates (${usd.pricedModels}/${usd.consideredModels})`
+        : '$ Rates';
+    }
 
     const filterNote = info.filtered
       ? `<div style="margin-bottom:6px"><span class="filter-indicator-pill">Filtered: ${esc([...state.selectedModels].map(shortModel).join(', '))} (${fmtShare(info.total, info.scopeTotal)} of total)<button class="filter-clear-btn" type="button" data-clear-model-filter title="Clear model filter">×</button></span></div>`
       : '';
+
+    const usdHdr = showUsdCol
+      ? `<th class="num">${usd.isPartial ? `Est. USD*<span class="cell-sub-pct">${usd.pricedModels}/${usd.consideredModels} models</span>` : 'Est. USD'}</th>`
+      : '';
+    const tilde = usd.isPartial ? '~' : '';
 
     const rowsHtml = `
       ${filterNote}
@@ -1062,6 +1239,7 @@
             <th>Token Type</th>
             <th class="num">Exact Total</th>
             <th class="num">Share</th>
+            ${usdHdr}
             ${showLast ? '<th class="num">Last Step</th>' : ''}
           </tr>
         </thead>
@@ -1070,29 +1248,63 @@
             <td><span class="token-type-cell"><i class="swatch swatch-cache"></i>Cached Read</span></td>
             <td class="num" style="color:var(--ci-cache)">${fmtExact(info.cached)}</td>
             <td class="num token-share-muted">${fmtShare(info.cached, info.total)}</td>
+            ${showUsdCol ? `<td class="num usd-val">${tilde}${fmtUsd(usd.cacheUsd)}</td>` : ''}
             ${showLast ? `<td class="num">${fmtExact(lp.cacheReadTokens)}</td>` : ''}
           </tr>
           <tr>
             <td><span class="token-type-cell"><i class="swatch swatch-new"></i>New Input</span></td>
             <td class="num" style="color:var(--ci-new)">${fmtExact(info.fresh)}</td>
             <td class="num token-share-muted">${fmtShare(info.fresh, info.total)}</td>
+            ${showUsdCol ? `<td class="num usd-val">${tilde}${fmtUsd(usd.newUsd)}</td>` : ''}
             ${showLast ? `<td class="num">${fmtExact(lp.inputTokens)}</td>` : ''}
           </tr>
           <tr>
             <td><span class="token-type-cell"><i class="swatch swatch-out"></i>Output</span></td>
             <td class="num" style="color:var(--ci-out)">${fmtExact(info.out)}</td>
             <td class="num token-share-muted">${fmtShare(info.out, info.total)}</td>
+            ${showUsdCol ? `<td class="num usd-val">${tilde}${fmtUsd(usd.outUsd)}</td>` : ''}
             ${showLast ? `<td class="num">${fmtExact(lp.outputTokens)}</td>` : ''}
           </tr>
           <tr class="total-row">
             <td><span class="token-type-cell"><i class="swatch swatch-total"></i>Total</span></td>
             <td class="num">${fmtExact(info.total)}</td>
             <td class="num token-share-muted">${info.filtered ? fmtShare(info.total, info.scopeTotal) : '100%'}</td>
-            ${showLast ? `<td class="num">${fmtExact(lastTotal)}</td>` : ''}
+            ${showUsdCol ? `<td class="num usd-val" title="${usd.isPartial ? `Partial estimate covering ${fmtShare(usd.pricedTokens, usd.consideredTokens)} of tokens (${usd.pricedModels}/${usd.consideredModels} models)` : 'Estimated total USD based on your configured rates'}">${tilde}${fmtUsd(usd.totalUsd)}</td>` : ''}
+            ${showLast ? `<td class="num">${fmtExact(lastTotal)}${lastUsd ? `<span class="cell-sub-pct">${fmtUsd(lastUsd.totalUsd)}</span>` : ''}</td>` : ''}
           </tr>
         </tbody>
       </table>
     `;
+
+    const stripParts = [];
+    if (showUsdCol && usd.savedUsd > 0.0001) {
+      stripParts.push(`
+        <div class="usd-savings-strip">
+          <span>Context caching saved est. <strong>${tilde}${fmtUsd(usd.savedUsd)}</strong> vs. uncached input</span>
+          <span>${usd.isPartial ? `Across ${usd.pricedModels}/${usd.consideredModels} priced models` : 'Est. from your $/1M rates'}</span>
+        </div>
+      `);
+    }
+    if (showUsdCol && usd.isPartial) {
+      const missingList = usd.unpricedFamilies.slice(0, 3).join(', ') + (usd.unpricedFamilies.length > 3 ? ` +${usd.unpricedFamilies.length - 3}` : '');
+      stripParts.push(`
+        <div class="usd-unconfigured-strip">
+          <span>*Partial est. covers <strong>${fmtShare(usd.pricedTokens, usd.consideredTokens)}</strong> of tokens — missing rate for ${esc(missingList || 'unconfigured model')}.</span>
+          <button class="mini-btn" type="button" data-open-rates="${esc(usd.unpricedFamilies[0] || '')}">Set rate</button>
+        </div>
+      `);
+    } else if (!showUsdCol && info.models.length > 0 && !state.ratesOpen) {
+      const missingHint = info.filtered && usd.unpricedFamilies.length > 0
+        ? `No $/1M rate set for ${esc(usd.unpricedFamilies.join(', '))}.`
+        : 'Set $/1M token rates per model to see estimated USD cost & cache savings.';
+      stripParts.push(`
+        <div class="usd-unconfigured-strip">
+          <span>${missingHint}</span>
+          <button class="mini-btn" type="button" data-open-rates="${esc(usd.unpricedFamilies[0] || '')}">Configure $ rates</button>
+        </div>
+      `);
+    }
+    const usdStripHtml = stripParts.join('');
 
     let modelsHtml = '';
     if (info.models.length >= 1) {
@@ -1100,10 +1312,17 @@
       let sumCache = 0;
       let sumNew = 0;
       let sumOut = 0;
+      let sumAllUsd = 0;
+      let anyModelUsd = false;
       for (const m of info.models) {
         sumCache += m.cacheRead || 0;
         sumNew += m.newInput || 0;
         sumOut += m.output || 0;
+        const mEst = usd.perModel.get(m.model);
+        if (mEst) {
+          anyModelUsd = true;
+          sumAllUsd += mEst.totalUsd;
+        }
       }
       const sumTotal = sumCache + sumNew + sumOut;
 
@@ -1113,10 +1332,15 @@
         const mOut = m.output || 0;
         const mTot = mCache + mNew + mOut;
         const pctTotal = sumTotal > 0 ? (mTot / sumTotal) * 100 : 0;
+        const mEst = usd.perModel.get(m.model);
         const rowCls = info.models.length > 1
           ? ('model-row' + (info.filtered ? (state.selectedModels.has(m.model) ? ' selected' : ' dimmed') : ''))
           : '';
         const clickAttr = info.models.length > 1 ? ` data-model-row="${esc(m.model)}"` : '';
+        const famKey = modelRateKey(m.model);
+        const usdCell = anyModelUsd
+          ? `<td class="num usd-val${mEst ? '' : ' muted'}">${mEst ? `${fmtUsd(mEst.totalUsd)}<span class="cell-sub-pct">${fmtShare(mEst.totalUsd, sumAllUsd)}</span>` : `<button class="mini-btn" type="button" data-open-rates="${esc(famKey)}" title="Set $/1M rate for ${esc(famKey)}">Set</button>`}</td>`
+          : '';
         return `
           <tr class="${rowCls}"${clickAttr} title="${info.models.length > 1 ? `Click to filter by ${esc(m.model)}` : esc(m.model)}">
             <td class="model-name-cell">${esc(shortModel(m.model))}</td>
@@ -1138,6 +1362,7 @@
               <span class="cell-sub-pct">${fmtShare(mTot, sumTotal)}</span>
               <span class="share-bar-track"><span class="share-bar-fill" style="width:${pctTotal.toFixed(1)}%"></span></span>
             </td>
+            ${usdCell}
           </tr>
         `;
       }).join('');
@@ -1155,6 +1380,7 @@
                   <th class="num">New<span class="cell-sub-pct">% of new</span></th>
                   <th class="num">Out<span class="cell-sub-pct">% of out</span></th>
                   <th class="num">Total<span class="cell-sub-pct">% of all</span></th>
+                  ${anyModelUsd ? '<th class="num">Est. USD<span class="cell-sub-pct">% of cost</span></th>' : ''}
                 </tr>
               </thead>
               <tbody>${mRows}</tbody>
@@ -1164,7 +1390,7 @@
       `;
     }
 
-    body.innerHTML = rowsHtml + modelsHtml;
+    body.innerHTML = rowsHtml + usdStripHtml + modelsHtml;
     const det = body.querySelector('[data-models-details]');
     if (det) {
       det.addEventListener('toggle', () => {
@@ -1177,6 +1403,158 @@
     body.querySelectorAll('[data-clear-model-filter]').forEach((btn) => {
       btn.addEventListener('click', clearModelFilter);
     });
+    body.querySelectorAll('[data-open-rates]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        toggleRatesEditor(true, btn.dataset.openRates || '');
+      });
+    });
+  }
+
+  function collectRateKeys(d) {
+    const activeKeys = new Set();
+    const addModels = (arr) => {
+      for (const m of arr || []) {
+        if (m && m.model) activeKeys.add(modelRateKey(m.model));
+      }
+    };
+    addModels(d?.summaryAll?.modelsUsed || d?.summary?.modelsUsed);
+    for (const sub of d?.subagents || []) addModels(sub.modelsUsed);
+    const savedKeys = Object.keys(state.usdRates?.models || {});
+    const allKeys = [...new Set([...activeKeys, ...savedKeys])];
+    return { activeKeys, allKeys };
+  }
+
+  function toggleRatesEditor(forceState = null, focusKey = '') {
+    state.ratesOpen = forceState === null ? !state.ratesOpen : Boolean(forceState);
+    renderRatesEditor(state.data, focusKey);
+    if (state.data) renderTokenBreakdown(state.data);
+  }
+
+  function renderRatesEditor(d, focusKey = '') {
+    const panel = $('rates-editor-panel');
+    if (!panel) return;
+    if (!state.ratesOpen) {
+      panel.classList.add('hidden');
+      panel.innerHTML = '';
+      return;
+    }
+
+    panel.classList.remove('hidden');
+    const { activeKeys, allKeys } = collectRateKeys(d);
+    const fb = state.usdRates.fallback || {};
+
+    const rows = allKeys.map((key) => {
+      const r = state.usdRates.models[key] || {};
+      const inChat = activeKeys.has(key);
+      const hasSaved = isValidRateEntry(state.usdRates.models[key]);
+      return `
+        <span class="rate-model-label" title="${esc(key)}${inChat ? ' (in current chat)' : ' (saved)'}">${esc(key)}${inChat ? '' : ' ·'}</span>
+        <input class="rate-input" type="number" step="any" min="0" placeholder="—" value="${r.cache != null ? r.cache : ''}" data-rate-key="${esc(key)}" data-rate-field="cache" aria-label="${esc(key)} cached USD per 1M" />
+        <input class="rate-input" type="number" step="any" min="0" placeholder="—" value="${r.new != null ? r.new : ''}" data-rate-key="${esc(key)}" data-rate-field="new" aria-label="${esc(key)} new input USD per 1M" />
+        <input class="rate-input" type="number" step="any" min="0" placeholder="—" value="${r.out != null ? r.out : ''}" data-rate-key="${esc(key)}" data-rate-field="out" aria-label="${esc(key)} output USD per 1M" />
+        <button class="mini-btn" type="button" data-clear-rate="${esc(key)}" title="Clear rate" ${hasSaved ? '' : 'style="visibility:hidden"'}>×</button>
+      `;
+    }).join('');
+
+    panel.innerHTML = `
+      <div class="rates-panel-head">
+        <div>
+          <div class="rates-panel-title">Model USD Rates ($ per 1M tokens)</div>
+          <div class="rates-hint">Grouped automatically by model family (applies to low/med/high/xhigh). Saved locally in your browser.</div>
+        </div>
+        <button class="mini-btn" type="button" data-close-rates>Done</button>
+      </div>
+      ${allKeys.length > 0 ? `
+        <div class="rates-grid">
+          <span class="rates-grid-hdr">Model Family</span>
+          <span class="rates-grid-hdr num" style="color:var(--ci-cache)">Cached</span>
+          <span class="rates-grid-hdr num" style="color:var(--ci-new)">New</span>
+          <span class="rates-grid-hdr num" style="color:var(--ci-out)">Out</span>
+          <span></span>
+          ${rows}
+        </div>
+      ` : '<div class="muted-note">Models will appear here automatically once a model step is logged.</div>'}
+      <div class="rates-fallback-row">
+        <label class="rates-check">
+          <input type="checkbox" id="chk-fallback-rate" ${state.usdRates.useFallback ? 'checked' : ''} />
+          <span>Fallback rate for unconfigured models ($/1M)</span>
+        </label>
+        <div class="rates-grid" style="grid-template-columns:repeat(3, minmax(54px, 70px));margin-left:auto">
+          <input class="rate-input" type="number" step="any" min="0" placeholder="Cache" value="${fb.cache != null ? fb.cache : ''}" data-fb-field="cache" ${state.usdRates.useFallback ? '' : 'disabled'} />
+          <input class="rate-input" type="number" step="any" min="0" placeholder="New" value="${fb.new != null ? fb.new : ''}" data-fb-field="new" ${state.usdRates.useFallback ? '' : 'disabled'} />
+          <input class="rate-input" type="number" step="any" min="0" placeholder="Out" value="${fb.out != null ? fb.out : ''}" data-fb-field="out" ${state.usdRates.useFallback ? '' : 'disabled'} />
+        </div>
+      </div>
+    `;
+
+    panel.querySelector('[data-close-rates]')?.addEventListener('click', () => toggleRatesEditor(false));
+
+    panel.querySelectorAll('[data-rate-key]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const key = inp.dataset.rateKey;
+        const field = inp.dataset.rateField;
+        const val = parseRateNum(inp.value);
+        const entry = state.usdRates.models[key] || { cache: null, new: null, out: null };
+        entry[field] = val;
+        if (isValidRateEntry(entry)) {
+          state.usdRates.models[key] = entry;
+        } else {
+          delete state.usdRates.models[key];
+        }
+        saveUsdRates();
+        const clrBtn = panel.querySelector(`[data-clear-rate="${CSS.escape(key)}"]`);
+        if (clrBtn) clrBtn.style.visibility = isValidRateEntry(state.usdRates.models[key]) ? 'visible' : 'hidden';
+        if (state.data) {
+          renderTokenBreakdown(state.data);
+          renderSteps(state.data);
+        }
+      });
+    });
+
+    panel.querySelectorAll('[data-clear-rate]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        delete state.usdRates.models[btn.dataset.clearRate];
+        saveUsdRates();
+        renderRatesEditor(state.data);
+        if (state.data) {
+          renderTokenBreakdown(state.data);
+          renderSteps(state.data);
+        }
+      });
+    });
+
+    const fbChk = $('chk-fallback-rate');
+    if (fbChk) {
+      fbChk.addEventListener('change', () => {
+        state.usdRates.useFallback = fbChk.checked;
+        panel.querySelectorAll('[data-fb-field]').forEach((el) => { el.disabled = !fbChk.checked; });
+        saveUsdRates();
+        if (state.data) {
+          renderTokenBreakdown(state.data);
+          renderSteps(state.data);
+        }
+      });
+    }
+
+    panel.querySelectorAll('[data-fb-field]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        state.usdRates.fallback[inp.dataset.fbField] = parseRateNum(inp.value);
+        saveUsdRates();
+        if (state.data) {
+          renderTokenBreakdown(state.data);
+          renderSteps(state.data);
+        }
+      });
+    });
+
+    if (focusKey) {
+      const target = panel.querySelector(`[data-rate-key="${CSS.escape(focusKey)}"][data-rate-field="new"]`);
+      if (target) {
+        target.focus();
+        target.select();
+      }
+    }
   }
 
   // ---------- Interactive Zoomable Timeline Chart ----------
@@ -1756,6 +2134,7 @@
     const timeLine = ctx.hasRealTime
       ? `${fmtDateTime(p.createdAt)} (${fmtElapsed(ctx.ts[idx] - ctx.tMin)})`
       : '';
+    const stepEst = estimateTokensUsd(p.model, p.cacheReadTokens, p.inputTokens, p.outputTokens);
 
     tooltip.innerHTML = `
       <div class="tt-title">Step #${p.stepIndex} · ${esc(shortModel(p.model))}${p.undone ? ' <span class="pill pill-sys">Undone</span>' : ''}</div>
@@ -1765,6 +2144,7 @@
       <div class="tt-row"><span style="color:var(--ci-new)">New input</span><span>${fmtExact(p.inputTokens)}</span></div>
       <div class="tt-row"><span style="color:var(--ci-out)">Output</span><span>${fmtExact(p.outputTokens)}</span></div>
       <div class="tt-row"><span>Cache hit</span><span>${fmtPct(p.cacheHitRate)}</span></div>
+      ${stepEst ? `<div class="tt-row"><span>Est. USD</span><strong>${fmtUsd(stepEst.totalUsd)}</strong></div>` : ''}
       ${p.toolCount ? `<div class="tt-row"><span>Tool calls</span><span>${p.toolCount}</span></div>` : ''}
     `;
     tooltip.classList.remove('hidden');
@@ -1797,19 +2177,26 @@
       });
     });
 
+    // USD Rates drawer toggle
+    $('btn-usd-rates').addEventListener('click', () => toggleRatesEditor());
+
     // Copy exact tokens
     $('btn-copy-tokens').addEventListener('click', async () => {
       if (!state.data) return;
       const info = getActiveBreakdown(state.data);
+      const usd = computeModelsUsdSummary(info.models, info.filtered ? state.selectedModels : null);
       const label = info.useCombined ? 'Combined (Main + Subagents)' : 'Main Conversation';
       const filterSuffix = info.filtered ? ` · Filtered: ${[...state.selectedModels].join(', ')}` : '';
       const lines = [
         `Chat Inspector — Exact Token Breakdown (${label}${filterSuffix})`,
-        `Cached Read: ${fmtExact(info.cached)} (${fmtShare(info.cached, info.total)})`,
-        `New Input:   ${fmtExact(info.fresh)} (${fmtShare(info.fresh, info.total)})`,
-        `Output:      ${fmtExact(info.out)} (${fmtShare(info.out, info.total)})`,
-        `Total:       ${fmtExact(info.total)}`,
+        `Cached Read: ${fmtExact(info.cached)} (${fmtShare(info.cached, info.total)})${usd.hasAnyPriced ? ` · ${fmtUsd(usd.cacheUsd)}` : ''}`,
+        `New Input:   ${fmtExact(info.fresh)} (${fmtShare(info.fresh, info.total)})${usd.hasAnyPriced ? ` · ${fmtUsd(usd.newUsd)}` : ''}`,
+        `Output:      ${fmtExact(info.out)} (${fmtShare(info.out, info.total)})${usd.hasAnyPriced ? ` · ${fmtUsd(usd.outUsd)}` : ''}`,
+        `Total:       ${fmtExact(info.total)}${usd.hasAnyPriced ? ` · Est. ${usd.isPartial ? `~${fmtUsd(usd.totalUsd)} (${usd.pricedModels}/${usd.consideredModels} models, ${fmtShare(usd.pricedTokens, usd.consideredTokens)} of tokens)` : fmtUsd(usd.totalUsd)}` : ''}`,
       ];
+      if (usd.hasAnyPriced && usd.savedUsd > 0.0001) {
+        lines.push(`Cache Saved: ~${fmtUsd(usd.savedUsd)}`);
+      }
       if (info.models.length >= 1) {
         let sCache = 0;
         let sNew = 0;
@@ -1823,8 +2210,9 @@
         lines.push('', 'By Model:');
         for (const m of info.models) {
           const mTot = (m.cacheRead || 0) + (m.newInput || 0) + (m.output || 0);
+          const mEst = usd.perModel.get(m.model);
           lines.push(
-            `- ${m.model} (${m.steps} steps): Total ${fmtExact(mTot)} (${fmtShare(mTot, sTot)}) | Cached ${fmtExact(m.cacheRead)} (${fmtShare(m.cacheRead, sCache)}) | New ${fmtExact(m.newInput)} (${fmtShare(m.newInput, sNew)}) | Out ${fmtExact(m.output)} (${fmtShare(m.output, sOut)})`
+            `- ${m.model} (${m.steps} steps): Total ${fmtExact(mTot)} (${fmtShare(mTot, sTot)})${mEst ? ` · ${fmtUsd(mEst.totalUsd)}` : ''} | Cached ${fmtExact(m.cacheRead)} (${fmtShare(m.cacheRead, sCache)}) | New ${fmtExact(m.newInput)} (${fmtShare(m.newInput, sNew)}) | Out ${fmtExact(m.output)} (${fmtShare(m.output, sOut)})`
           );
         }
       }
@@ -2568,6 +2956,7 @@
 
     // Token breakdown grid for model steps
     if (st.totalContext != null) {
+      const stepEst = estimateTokensUsd(st.model, st.cacheReadTokens, st.inputTokens, st.outputTokens);
       blocks.push(`
         <div class="drawer-grid">
           <div class="drawer-stat"><div class="drawer-stat-k">Cached Read</div><div class="drawer-stat-v" style="color:var(--ci-cache)">${fmtExact(st.cacheReadTokens)}</div></div>
@@ -2575,6 +2964,7 @@
           <div class="drawer-stat"><div class="drawer-stat-k">Output</div><div class="drawer-stat-v" style="color:var(--ci-out)">${fmtExact(st.outputTokens)}</div></div>
           <div class="drawer-stat"><div class="drawer-stat-k">Total Context</div><div class="drawer-stat-v">${fmtExact(st.totalContext)}</div></div>
           <div class="drawer-stat"><div class="drawer-stat-k">Cache Hit</div><div class="drawer-stat-v">${fmtPct(st.cacheHitRate)}</div></div>
+          ${stepEst ? `<div class="drawer-stat"><div class="drawer-stat-k">Est. USD</div><div class="drawer-stat-v">${fmtUsd(stepEst.totalUsd)}</div></div>` : ''}
         </div>
       `);
     }
