@@ -8,6 +8,7 @@ description: >-
   IMPORTANT FOR MAIN AGENTS: Delegate this task immediately to a cheap isolated subagent
   via invoke_subagent (TypeName "self", Model "flash") telling it to read and follow this
   skill's SKILL.md so web search results and rate lookups stay out of the main context window.
+disable-model-invocation: true
 ---
 
 # Chat Inspector Model Rate Updater
