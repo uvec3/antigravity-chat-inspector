@@ -1,7 +1,9 @@
 (() => {
   const POLL_MS = 1500;
   const HIDDEN_POLL_MS = 15000;
+  const ALL_CHATS_POLL_MS = 10000;
   const STEP_PAGE_SIZE = 150;
+  const ALL_CHATS_PAGE_SIZE = 50;
 
   const $ = (id) => document.getElementById(id);
 
@@ -11,10 +13,27 @@
     location.search;
   const params = new URLSearchParams(rawSearch);
 
+  const ALL_PREFS_STORAGE_KEY = 'chatInspector.allChatsPrefs.v1';
+  function loadAllChatsPrefs() {
+    try {
+      const raw = localStorage.getItem(ALL_PREFS_STORAGE_KEY);
+      if (!raw) return {};
+      const p = JSON.parse(raw);
+      return p && typeof p === 'object' ? p : {};
+    } catch {
+      return {};
+    }
+  }
+  const savedAllPrefs = loadAllChatsPrefs();
+
   const state = {
     convId: '',
+    lastHostConvId: '',
+    overrideConvId: '',
+    overrideConvTitle: '',
     etag: '',
     data: null,
+    inspectReqSeq: 0,
     activeTab: 'overview',
     filter: 'all',
     search: '',
@@ -33,6 +52,7 @@
     selectedModels: new Set(), // empty = all models
     showUndone: false,
     ratesOpen: false,
+    allRatesOpen: false,
     usdRates: null, // persisted in sidecar data dir (rates.json) with localStorage fallback
     ratesStatKey: '',
     ratesVersion: 0,
@@ -50,13 +70,48 @@
     chartView: { start: 0, end: 1 },
     chartSeries: { cache: true, new: true, out: true, cp: true },
     chartDirty: false,
+    // All Chats global stats state
+    allChatsData: null,
+    allChatsEtag: '',
+    allChatsInFlight: false,
+    allChatsReqSeq: 0,
+    allChatsLastFetchMs: 0,
+    allChatsError: '',
+    allChartDirty: false,
+    allRangePreset: ['5h', '24h', '7d', '30d', 'all', 'custom'].includes(savedAllPrefs.rangePreset)
+      ? savedAllPrefs.rangePreset
+      : 'all',
+    allCustomFrom: typeof savedAllPrefs.customFrom === 'string' ? savedAllPrefs.customFrom : '',
+    allCustomTo: typeof savedAllPrefs.customTo === 'string' ? savedAllPrefs.customTo : '',
+    allSelectedModels: new Set(),
+    allModelsOpen: null,
+    allChartMetric: savedAllPrefs.chartMetric === 'usd' ? 'usd' : 'tokens',
+    allSort: ['recent', 'tokens', 'usd', 'steps'].includes(savedAllPrefs.sort) ? savedAllPrefs.sort : 'recent',
+    allSearch: '',
+    allChatLimit: ALL_CHATS_PAGE_SIZE,
+    allExpandedChats: new Set(),
     pollTimer: null,
     inFlight: false,
   };
 
   let chartCtx = null;
 
-  const currentConvId = () => window.sidecar?.conversationId || params.get('conversationId') || '';
+  const activeHostConvId = () => window.sidecar?.conversationId || params.get('conversationId') || '';
+  const currentConvId = () => state.overrideConvId || activeHostConvId();
+
+  function saveAllChatsPrefs() {
+    try {
+      localStorage.setItem(ALL_PREFS_STORAGE_KEY, JSON.stringify({
+        rangePreset: state.allRangePreset,
+        customFrom: state.allCustomFrom,
+        customTo: state.allCustomTo,
+        chartMetric: state.allChartMetric,
+        sort: state.allSort,
+      }));
+    } catch {
+      // Ignore storage errors in sandboxed contexts.
+    }
+  }
 
   // ---------- Host theme synchronization ----------
   function syncScheme() {
@@ -292,12 +347,12 @@
   }
 
   function updateRatesSyncBadgeDom() {
-    const badge = $('rates-sync-badge');
-    if (!badge) return;
     const meta = syncBadgeMeta();
-    badge.className = `rates-sync-badge ${meta.cls}`;
-    badge.textContent = meta.label;
-    badge.title = meta.title;
+    document.querySelectorAll('.rates-sync-badge').forEach((badge) => {
+      badge.className = `rates-sync-badge ${meta.cls}`;
+      badge.textContent = meta.label;
+      badge.title = meta.title;
+    });
   }
 
   state.usdRates = loadUsdRatesFromLocalStorage();
@@ -730,8 +785,11 @@
   }
 
   function isEditingRateInput() {
-    const panel = $('rates-editor-panel');
-    return Boolean(panel && document.activeElement && panel.contains(document.activeElement) && document.activeElement.tagName === 'INPUT');
+    const active = document.activeElement;
+    if (!active || active.tagName !== 'INPUT') return false;
+    const p1 = $('rates-editor-panel');
+    const p2 = $('all-rates-editor-panel');
+    return Boolean((p1 && p1.contains(active)) || (p2 && p2.contains(active)));
   }
 
   async function loadRatesFromDisk(isInitial = false) {
@@ -768,6 +826,12 @@
         renderSteps(state.data);
         if (state.ratesOpen && !isEditingRateInput()) {
           renderRatesEditor(state.data);
+        }
+      }
+      if (state.allChatsData) {
+        renderAllChats();
+        if (state.allRatesOpen && !isEditingRateInput()) {
+          renderRatesEditor(state.data, '', 'all-rates-editor-panel');
         }
       }
     } catch (err) {
@@ -847,7 +911,7 @@
   function saveInnerScrollPositions(container) {
     const saved = [];
     if (!container) return saved;
-    container.querySelectorAll('.md-body, .code-block').forEach((el, idx) => {
+    container.querySelectorAll('.md-body, .code-block, .chat-prompt-box').forEach((el, idx) => {
       if (el.scrollTop > 0) {
         saved.push({ idx, top: el.scrollTop });
       }
@@ -857,7 +921,7 @@
 
   function restoreInnerScrollPositions(container, saved) {
     if (!container || !saved || saved.length === 0) return;
-    const nodes = container.querySelectorAll('.md-body, .code-block');
+    const nodes = container.querySelectorAll('.md-body, .code-block, .chat-prompt-box');
     for (const { idx, top } of saved) {
       if (nodes[idx]) nodes[idx].scrollTop = top;
     }
@@ -984,34 +1048,65 @@
   }
 
   async function poll(force = false) {
+    // Track host conversation switches: if the user selects a different chat in Antigravity,
+    // automatically exit cross-chat inspection mode and follow the newly opened conversation.
+    const hostId = activeHostConvId();
+    if (hostId && state.lastHostConvId && hostId !== state.lastHostConvId && state.overrideConvId) {
+      state.overrideConvId = '';
+      state.overrideConvTitle = '';
+      renderInspectBanner();
+    }
+    if (hostId) state.lastHostConvId = hostId;
+    if (state.overrideConvId && hostId && hostId === state.overrideConvId) {
+      state.overrideConvId = '';
+      state.overrideConvTitle = '';
+      renderInspectBanner();
+    }
+
+    if (state.activeTab === 'all-chats') {
+      const stale = force || !state.allChatsData || (Date.now() - state.allChatsLastFetchMs) >= ALL_CHATS_POLL_MS;
+      if (stale) {
+        await fetchAllChats(force);
+      }
+    }
+
     if (state.inFlight && !force) return;
     const convId = currentConvId();
     if (convId !== state.convId) {
       resetForConversation(convId);
     }
 
+    renderInspectBanner();
     const dot = $('live-dot');
     if (!convId) {
       dot.className = 'live-dot idle';
-      showEmpty('No active conversation', 'Open a conversation to inspect its live tokens, compactions, tools, and steps.');
+      if (state.activeTab !== 'all-chats') {
+        showEmpty('No active conversation', 'Open a conversation to inspect its live tokens, compactions, tools, and steps — or switch to All Chats.');
+      }
       updateTabTitle(null);
       return;
     }
 
+    const reqSeq = ++state.inspectReqSeq;
     state.inFlight = true;
     try {
       const qs = new URLSearchParams({ conversationId: convId });
       if (state.etag && !force) qs.set('etag', state.etag);
       const res = await getJson(`/api/inspect?${qs.toString()}`);
 
+      // Ignore stale responses from an earlier conversation or superseded forced poll.
+      if (reqSeq !== state.inspectReqSeq || convId !== currentConvId()) return;
+
       if (!res.exists) {
         dot.className = 'live-dot idle';
         $('conv-badge').textContent = shortId(convId);
         $('conv-badge').title = convId;
-        showEmpty(
-          'No transcript yet',
-          'Waiting for .system_generated/logs/transcript.jsonl to appear for this conversation.'
-        );
+        if (state.activeTab !== 'all-chats') {
+          showEmpty(
+            'No transcript yet',
+            'Waiting for .system_generated/logs/transcript.jsonl to appear for this conversation.'
+          );
+        }
         updateTabTitle(null);
         return;
       }
@@ -1035,10 +1130,13 @@
       state.data = res;
       renderAll();
     } catch (err) {
+      if (reqSeq !== state.inspectReqSeq) return;
       dot.className = 'live-dot error';
       console.error('[chat-inspector] poll error:', err);
     } finally {
-      state.inFlight = false;
+      if (reqSeq === state.inspectReqSeq) {
+        state.inFlight = false;
+      }
     }
   }
 
@@ -1086,7 +1184,60 @@
   }
 
   // ---------- Tabs & Rendering ----------
-  const TAB_IDS = ['overview', 'steps', 'tools', 'subagents'];
+  const TAB_IDS = ['overview', 'steps', 'tools', 'subagents', 'all-chats'];
+
+  function renderInspectBanner() {
+    const banner = $('inspect-banner');
+    const label = $('inspect-banner-label');
+    const backBtn = $('btn-back-active');
+    if (!banner || !label) return;
+    if (state.overrideConvId) {
+      banner.classList.remove('hidden');
+      const short = shortId(state.overrideConvId);
+      label.textContent = state.overrideConvTitle
+        ? `${short} · ${state.overrideConvTitle}`
+        : short;
+      label.title = `${state.overrideConvId}${state.overrideConvTitle ? `\n${state.overrideConvTitle}` : ''}`;
+      if (backBtn) backBtn.textContent = activeHostConvId() ? '← Active chat' : '← Back';
+    } else {
+      banner.classList.add('hidden');
+    }
+  }
+
+  function inspectChatById(convId, title = '') {
+    if (!convId) return;
+    const hostId = activeHostConvId();
+    if (hostId && hostId === convId) {
+      state.overrideConvId = '';
+      state.overrideConvTitle = '';
+    } else {
+      state.overrideConvId = convId;
+      state.overrideConvTitle = title || '';
+    }
+    if (convId !== state.convId) {
+      resetForConversation(convId);
+      $('empty-title').textContent = 'Loading conversation…';
+      $('empty-body').textContent = `Fetching transcript for ${shortId(convId)}…`;
+    }
+    renderInspectBanner();
+    setActiveTab('overview', true);
+    poll(true);
+  }
+
+  function clearInspectOverride() {
+    if (!state.overrideConvId) return;
+    state.overrideConvId = '';
+    state.overrideConvTitle = '';
+    const hostId = activeHostConvId();
+    if (hostId !== state.convId) {
+      resetForConversation(hostId);
+    }
+    renderInspectBanner();
+    if (state.allChatsData) renderAllChats();
+    poll(true);
+  }
+
+  $('btn-back-active')?.addEventListener('click', () => clearInspectOverride());
 
   function setActiveTab(tabId, scrollTop = false) {
     if (!TAB_IDS.includes(tabId)) return;
@@ -1097,6 +1248,39 @@
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
     });
+
+    const isAllChats = tabId === 'all-chats';
+    $('panel-all-chats')?.classList.toggle('hidden', !isAllChats);
+
+    if (isAllChats) {
+      $('dashboard')?.classList.add('hidden');
+      $('empty-state')?.classList.add('hidden');
+      $('btn-toggle-undone')?.classList.add('hidden');
+      $('chart-tooltip')?.classList.add('hidden');
+      if (scrollTop) window.scrollTo({ top: 0 });
+      if (state.allChatsData) {
+        renderAllChats();
+        requestAnimationFrame(() => {
+          if (state.activeTab === 'all-chats' && state.allChatsData) {
+            renderAllUsageChart(computeAllChatsView(state.allChatsData));
+          }
+        });
+      }
+      if (!state.allChatsData || (Date.now() - state.allChatsLastFetchMs) >= ALL_CHATS_POLL_MS) {
+        fetchAllChats(!state.allChatsData);
+      }
+      return;
+    }
+
+    if (state.data && state.data.summary) {
+      $('empty-state')?.classList.add('hidden');
+      $('dashboard')?.classList.remove('hidden');
+      renderHeader(state.data);
+    } else {
+      $('dashboard')?.classList.add('hidden');
+      $('empty-state')?.classList.remove('hidden');
+    }
+
     document.querySelectorAll('#dashboard [data-panel]').forEach((panel) => {
       panel.classList.toggle('hidden', panel.dataset.panel !== tabId);
     });
@@ -1127,25 +1311,29 @@
   function showEmpty(title, body) {
     $('empty-title').textContent = title;
     $('empty-body').textContent = body;
-    $('empty-state').classList.remove('hidden');
-    $('dashboard').classList.add('hidden');
-    $('tab-bar').classList.add('hidden');
+    if (state.activeTab !== 'all-chats') {
+      $('empty-state').classList.remove('hidden');
+      $('dashboard').classList.add('hidden');
+    }
   }
 
   function renderAll() {
     const d = state.data;
     if (!d || !d.summary) return;
 
+    const isAllChats = state.activeTab === 'all-chats';
     const wasHidden = $('dashboard').classList.contains('hidden');
-    $('empty-state').classList.add('hidden');
-    $('dashboard').classList.remove('hidden');
-    $('tab-bar').classList.remove('hidden');
-    if (wasHidden) setActiveTab(state.activeTab);
+    if (!isAllChats) {
+      $('empty-state').classList.add('hidden');
+      $('dashboard').classList.remove('hidden');
+      if (wasHidden) setActiveTab(state.activeTab);
+    }
 
     const s = d.summary;
     updateTabTitle(s);
 
     renderHeader(d);
+    if (isAllChats) $('btn-toggle-undone')?.classList.add('hidden');
     renderModelFilterBar(d);
     renderKpis(d);
     renderTokenBreakdown(d);
@@ -1842,12 +2030,13 @@
     const activeKeys = new Set();
     const addModels = (arr) => {
       for (const m of arr || []) {
-        if (m && m.model) activeKeys.add(modelRateKey(m.model));
+        if (m && m.model && m.model !== 'unknown') activeKeys.add(modelRateKey(m.model));
       }
     };
     addModels(d?.summaryAll?.modelsUsed || d?.summary?.modelsUsed);
     for (const sub of d?.subagents || []) addModels(sub.modelsUsedAll || sub.modelsUsed);
     for (const btw of getSideQuestions(d)) addModels(btw.modelsUsedAll || btw.modelsUsed);
+    addModels(state.allChatsData?.summary?.modelsUsed);
     const savedKeys = Object.keys(state.usdRates?.models || {});
     const allKeys = [...new Set([...activeKeys, ...savedKeys])];
     return { activeKeys, allKeys };
@@ -1855,8 +2044,14 @@
 
   function toggleRatesEditor(forceState = null, focusKey = '') {
     state.ratesOpen = forceState === null ? !state.ratesOpen : Boolean(forceState);
-    renderRatesEditor(state.data, focusKey);
+    renderRatesEditor(state.data, focusKey, 'rates-editor-panel');
     if (state.data) renderTokenBreakdown(state.data);
+  }
+
+  function toggleAllRatesEditor(forceState = null, focusKey = '') {
+    state.allRatesOpen = forceState === null ? !state.allRatesOpen : Boolean(forceState);
+    renderRatesEditor(state.data, focusKey, 'all-rates-editor-panel');
+    if (state.allChatsData) renderAllChats();
   }
 
   async function triggerRatesRefresh() {
@@ -1864,7 +2059,8 @@
     state.ratesRefreshStatus = 'starting';
     state.ratesRefreshError = '';
     state.ratesRefreshBaselineKey = state.ratesStatKey;
-    if (state.ratesOpen) renderRatesEditor(state.data);
+    if (state.ratesOpen) renderRatesEditor(state.data, '', 'rates-editor-panel');
+    if (state.allRatesOpen) renderRatesEditor(state.data, '', 'all-rates-editor-panel');
 
     try {
       const res = await postJson('/api/rates/refresh', {});
@@ -1881,14 +2077,33 @@
     }
 
     if (state.ratesOpen && !isEditingRateInput()) {
-      renderRatesEditor(state.data);
+      renderRatesEditor(state.data, '', 'rates-editor-panel');
+    }
+    if (state.allRatesOpen && !isEditingRateInput()) {
+      renderRatesEditor(state.data, '', 'all-rates-editor-panel');
     }
   }
 
-  function renderRatesEditor(d, focusKey = '') {
-    const panel = $('rates-editor-panel');
+  function notifyRatesChanged() {
+    state.ratesVersion++;
+    if (state.data) {
+      renderKpis(state.data);
+      renderTokenBreakdown(state.data);
+      renderCompactions(state.data);
+      renderSubagents(state.data);
+      renderSteps(state.data);
+    }
+    if (state.allChatsData) {
+      renderAllChats();
+    }
+  }
+
+  function renderRatesEditor(d, focusKey = '', panelId = 'rates-editor-panel') {
+    const panel = $(panelId);
     if (!panel) return;
-    if (!state.ratesOpen) {
+    const isAllPanel = panelId === 'all-rates-editor-panel';
+    const isOpen = isAllPanel ? state.allRatesOpen : state.ratesOpen;
+    if (!isOpen) {
       panel.classList.add('hidden');
       panel.innerHTML = '';
       return;
@@ -1905,7 +2120,7 @@
       const fresh = formatRateFreshness(r);
       return `
         <div class="rate-model-cell">
-          <span class="rate-model-label" title="${esc(key)}${inChat ? ' (in current chat)' : ' (saved)'}">${esc(key)}${inChat ? '' : ' ·'}</span>
+          <span class="rate-model-label" title="${esc(key)}${inChat ? ' (discovered)' : ' (saved)'}">${esc(key)}${inChat ? '' : ' ·'}</span>
           <span class="rate-freshness" data-rate-freshness="${esc(key)}" title="${esc(fresh.title)}">${esc(fresh.short)}</span>
         </div>
         <input class="rate-input" type="number" step="any" min="0" placeholder="—" value="${r.cache != null ? r.cache : ''}" data-rate-key="${esc(key)}" data-rate-field="cache" aria-label="${esc(key)} cached USD per 1M" />
@@ -1943,7 +2158,7 @@
         <div>
           <div class="rates-panel-title-row">
             <span class="rates-panel-title">Model USD Rates ($ per 1M tokens)</span>
-            <span id="rates-sync-badge" class="rates-sync-badge ${badge.cls}" title="${esc(badge.title)}">${esc(badge.label)}</span>
+            <span class="rates-sync-badge ${badge.cls}" title="${esc(badge.title)}">${esc(badge.label)}</span>
           </div>
           <div class="rates-hint">Grouped by model family (low/med/high/xhigh). Cached in sidecar data across restarts.</div>
         </div>
@@ -1964,7 +2179,7 @@
       ` : '<div class="muted-note">Models will appear here automatically once a model step is logged.</div>'}
       <div class="rates-fallback-row">
         <label class="rates-check">
-          <input type="checkbox" id="chk-fallback-rate" ${state.usdRates.useFallback ? 'checked' : ''} />
+          <input type="checkbox" data-chk-fallback ${state.usdRates.useFallback ? 'checked' : ''} />
           <span>Fallback rate for unconfigured models ($/1M)</span>
         </label>
         <div class="rates-grid" style="grid-template-columns:repeat(3, minmax(54px, 70px));margin-left:auto">
@@ -1988,7 +2203,8 @@
 
     panel.querySelector('[data-close-rates]')?.addEventListener('click', () => {
       if (state.ratesSaveTimer) persistRatesToDisk(true);
-      toggleRatesEditor(false);
+      if (isAllPanel) toggleAllRatesEditor(false);
+      else toggleRatesEditor(false);
     });
 
     panel.querySelectorAll('[data-rate-key]').forEach((inp) => {
@@ -2014,14 +2230,7 @@
           freshEl.textContent = fresh.short;
           freshEl.title = fresh.title;
         }
-        if (state.data) {
-          state.ratesVersion++;
-          renderKpis(state.data);
-          renderTokenBreakdown(state.data);
-          renderCompactions(state.data);
-          renderSubagents(state.data);
-          renderSteps(state.data);
-        }
+        notifyRatesChanged();
       });
     });
 
@@ -2029,32 +2238,18 @@
       btn.addEventListener('click', () => {
         delete state.usdRates.models[btn.dataset.clearRate];
         persistRatesToDisk(true);
-        state.ratesVersion++;
-        renderRatesEditor(state.data);
-        if (state.data) {
-          renderKpis(state.data);
-          renderTokenBreakdown(state.data);
-          renderCompactions(state.data);
-          renderSubagents(state.data);
-          renderSteps(state.data);
-        }
+        renderRatesEditor(state.data, '', panelId);
+        notifyRatesChanged();
       });
     });
 
-    const fbChk = $('chk-fallback-rate');
+    const fbChk = panel.querySelector('[data-chk-fallback]');
     if (fbChk) {
       fbChk.addEventListener('change', () => {
         state.usdRates.useFallback = fbChk.checked;
         panel.querySelectorAll('[data-fb-field]').forEach((el) => { el.disabled = !fbChk.checked; });
         persistRatesToDisk(true);
-        state.ratesVersion++;
-        if (state.data) {
-          renderKpis(state.data);
-          renderTokenBreakdown(state.data);
-          renderCompactions(state.data);
-          renderSubagents(state.data);
-          renderSteps(state.data);
-        }
+        notifyRatesChanged();
       });
     }
 
@@ -2062,14 +2257,7 @@
       inp.addEventListener('input', () => {
         state.usdRates.fallback[inp.dataset.fbField] = parseRateNum(inp.value);
         persistRatesToDisk(false);
-        state.ratesVersion++;
-        if (state.data) {
-          renderKpis(state.data);
-          renderTokenBreakdown(state.data);
-          renderCompactions(state.data);
-          renderSubagents(state.data);
-          renderSteps(state.data);
-        }
+        notifyRatesChanged();
       });
     });
 
@@ -4330,6 +4518,1184 @@
     state.stepLimit += STEP_PAGE_SIZE;
     if (state.data) renderSteps(state.data);
   });
+
+  // =========================================================================
+  // All Chats Global Statistics Tab
+  // =========================================================================
+
+  let lastAllBreakdownText = '';
+  let allChartCtx = null;
+
+  function toDatetimeLocalValue(ms) {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '';
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function getAllRangeWindow() {
+    const now = Date.now();
+    // Floor rolling preset start to the minute and keep upper bound open (null = "now")
+    // so live steps are never cut off and ETag caching works within each minute.
+    const floorMin = (ms) => Math.floor(ms / 60_000) * 60_000;
+    switch (state.allRangePreset) {
+      case '5h': return { fromMs: floorMin(now - 5 * 3_600_000), toMs: null };
+      case '24h': return { fromMs: floorMin(now - 24 * 3_600_000), toMs: null };
+      case '7d': return { fromMs: floorMin(now - 7 * 86_400_000), toMs: null };
+      case '30d': return { fromMs: floorMin(now - 30 * 86_400_000), toMs: null };
+      case 'custom': {
+        let f = state.allCustomFrom ? Date.parse(state.allCustomFrom) : NaN;
+        let t = state.allCustomTo ? Date.parse(state.allCustomTo) : NaN;
+        if (Number.isFinite(f) && Number.isFinite(t) && f > t) {
+          const tmp = f;
+          f = t;
+          t = tmp;
+        }
+        return {
+          fromMs: Number.isFinite(f) ? f : null,
+          toMs: Number.isFinite(t) ? t : null,
+        };
+      }
+      default:
+        return { fromMs: null, toMs: null };
+    }
+  }
+
+  function fmtBucketLabel(startMs, granularity) {
+    const d = new Date(startMs);
+    if (Number.isNaN(d.getTime())) return '';
+    if (granularity === '15m' || granularity === '1h') {
+      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+    }
+    if (granularity === 'day') {
+      return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    }
+    return `Wk ${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
+  }
+
+  function fmtBucketRangeTitle(b, granularity) {
+    const s = new Date(b.startMs);
+    const e = new Date(b.endMs);
+    if (Number.isNaN(s.getTime())) return '';
+    if (granularity === '15m' || granularity === '1h') {
+      const dateStr = s.toLocaleDateString([], { month: 'short', day: 'numeric' });
+      const t1 = s.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+      const t2 = e.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+      return `${dateStr}, ${t1} – ${t2}`;
+    }
+    if (granularity === 'day') {
+      return s.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+    }
+    const endInc = new Date(b.endMs - 86_400_000);
+    return `${s.toLocaleDateString([], { month: 'short', day: 'numeric' })} – ${endInc.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}`;
+  }
+
+  function fmtRelativeShort(iso) {
+    if (!iso) return '';
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return '';
+    const diff = Date.now() - ms;
+    if (diff < 60_000 && diff >= -5000) return 'just now';
+    if (diff >= 0 && diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
+    if (diff >= 0 && diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
+    const d = new Date(ms);
+    return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  }
+
+  async function fetchAllChats(force = false) {
+    if (state.allChatsInFlight && !force) return;
+    const reqSeq = ++state.allChatsReqSeq;
+    state.allChatsInFlight = true;
+    state.allChatsError = '';
+
+    if (!state.allChatsData) {
+      const note = $('all-status-note');
+      if (note) {
+        note.textContent = 'Scanning transcripts across all chats…';
+        note.classList.remove('hidden');
+      }
+      $('all-chats-body')?.classList.add('hidden');
+    }
+
+    try {
+      const { fromMs, toMs } = getAllRangeWindow();
+      const qs = new URLSearchParams();
+      if (fromMs !== null) qs.set('from', String(Math.floor(fromMs)));
+      if (toMs !== null) qs.set('to', String(Math.floor(toMs)));
+      qs.set('tzOffset', String(new Date().getTimezoneOffset()));
+      if (state.allChatsEtag && !force) qs.set('etag', state.allChatsEtag);
+
+      const res = await getJson(`/api/all-chats?${qs.toString()}`);
+
+      // Drop out-of-order responses from superseded filter/range requests.
+      if (reqSeq !== state.allChatsReqSeq) return;
+
+      state.allChatsLastFetchMs = Date.now();
+
+      if (
+        typeof res.ratesKey === 'string' &&
+        state.ratesLoadedFromDisk &&
+        !state.ratesSaveTimer &&
+        state.ratesSyncStatus !== 'saving' &&
+        res.ratesKey !== state.ratesStatKey
+      ) {
+        loadRatesFromDisk(false);
+      }
+
+      if (res.unchanged) return;
+
+      state.allChatsEtag = res.etag || '';
+      state.allChatsData = res;
+      const badge = $('badge-all-chats');
+      if (badge && res.summary) {
+        badge.textContent = String(res.summary.activeChats || 0);
+        badge.classList.remove('hidden');
+      }
+      renderAllChats();
+    } catch (err) {
+      if (reqSeq !== state.allChatsReqSeq) return;
+      state.allChatsError = err?.message || 'Failed to load global statistics';
+      console.error('[chat-inspector] all-chats error:', err);
+      renderAllChats();
+    } finally {
+      if (reqSeq === state.allChatsReqSeq) {
+        state.allChatsInFlight = false;
+      }
+    }
+  }
+
+  function computeAllChatsView(d) {
+    const rawModels = d.summary?.modelsUsed || [];
+    if (rawModels.length < 2) {
+      state.allSelectedModels.clear();
+    } else {
+      const availableSet = new Set(rawModels.map((m) => m.model));
+      for (const m of [...state.allSelectedModels]) {
+        if (!availableSet.has(m)) state.allSelectedModels.delete(m);
+      }
+      if (state.allSelectedModels.size === rawModels.length) {
+        state.allSelectedModels.clear();
+      }
+    }
+
+    const filtered = state.allSelectedModels.size > 0;
+    const sel = state.allSelectedModels;
+
+    const chats = [];
+    for (const c of d.chats || []) {
+      if (!filtered) {
+        const usd = computeModelsUsdSummary(c.modelsUsed || []);
+        chats.push({ ...c, usd });
+        continue;
+      }
+      const matchedModels = (c.modelsUsed || []).filter((m) => sel.has(m.model));
+      if (matchedModels.length === 0) continue;
+      let newIn = 0;
+      let cache = 0;
+      let out = 0;
+      let mSteps = 0;
+      let cps = 0;
+      for (const m of matchedModels) {
+        newIn += m.newInput || 0;
+        cache += m.cacheRead || 0;
+        out += m.output || 0;
+        mSteps += m.steps || 0;
+        cps += m.compactions || 0;
+      }
+      const totIn = newIn + cache;
+      const usd = computeModelsUsdSummary(matchedModels);
+      chats.push({
+        ...c,
+        totalNewInput: newIn,
+        totalCacheRead: cache,
+        totalOutput: out,
+        totalTokensProcessed: newIn + cache + out,
+        overallCacheHitRate: totIn > 0 ? cache / totIn : null,
+        modelSteps: mSteps,
+        compactionCount: cps,
+        modelsUsed: matchedModels,
+        latestModel: matchedModels[0]?.model || c.latestModel,
+        usd,
+      });
+    }
+
+    const modelsUsed = filtered ? rawModels.filter((m) => sel.has(m.model)) : rawModels;
+    let totalNewInput = 0;
+    let totalCacheRead = 0;
+    let totalOutput = 0;
+    let modelSteps = 0;
+    let compactionCount = 0;
+    if (filtered) {
+      for (const m of modelsUsed) {
+        totalNewInput += m.newInput || 0;
+        totalCacheRead += m.cacheRead || 0;
+        totalOutput += m.output || 0;
+        modelSteps += m.steps || 0;
+        compactionCount += m.compactions || 0;
+      }
+    } else {
+      totalNewInput = d.summary.totalNewInput || 0;
+      totalCacheRead = d.summary.totalCacheRead || 0;
+      totalOutput = d.summary.totalOutput || 0;
+      modelSteps = d.summary.modelSteps || 0;
+      compactionCount = d.summary.compactionCount || 0;
+    }
+
+    const totalIn = totalNewInput + totalCacheRead;
+    const usd = computeModelsUsdSummary(modelsUsed);
+
+    const buckets = (d.buckets || []).map((b) => {
+      const bm = filtered ? (b.byModel || []).filter((m) => sel.has(m.model)) : (b.byModel || []);
+      let cacheRead = 0;
+      let newInput = 0;
+      let output = 0;
+      let bSteps = 0;
+      let bCps = 0;
+      if (filtered) {
+        for (const m of bm) {
+          cacheRead += m.cacheRead || 0;
+          newInput += m.newInput || 0;
+          output += m.output || 0;
+          bSteps += m.steps || 0;
+          bCps += m.compactions || 0;
+        }
+      } else {
+        cacheRead = b.cacheRead || 0;
+        newInput = b.newInput || 0;
+        output = b.output || 0;
+        bSteps = b.modelSteps || 0;
+        bCps = b.compactions || 0;
+      }
+      const bUsd = computeModelsUsdSummary(bm);
+      return {
+        startMs: b.startMs,
+        endMs: b.endMs,
+        cacheRead,
+        newInput,
+        output,
+        totalTokens: cacheRead + newInput + output,
+        modelSteps: bSteps,
+        compactions: bCps,
+        chatCount: filtered ? null : b.chatCount,
+        byModel: bm,
+        usd: bUsd,
+      };
+    });
+
+    return {
+      filtered,
+      rawModels,
+      modelsUsed,
+      range: d.range || {},
+      summary: {
+        ...d.summary,
+        activeChats: chats.length,
+        totalNewInput,
+        totalCacheRead,
+        totalOutput,
+        totalTokensProcessed: totalNewInput + totalCacheRead + totalOutput,
+        overallCacheHitRate: totalIn > 0 ? totalCacheRead / totalIn : null,
+        modelSteps,
+        compactionCount,
+      },
+      usd,
+      buckets,
+      chats,
+    };
+  }
+
+  function renderAllRangeBar(d, view) {
+    document.querySelectorAll('#all-range-presets [data-all-range]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.allRange === state.allRangePreset);
+    });
+
+    const customEl = $('all-custom-range');
+    if (customEl) {
+      customEl.classList.toggle('hidden', state.allRangePreset !== 'custom');
+    }
+
+    const metaEl = $('all-range-meta');
+    if (!metaEl) return;
+    if (!d || !d.summary) {
+      metaEl.textContent = '';
+      return;
+    }
+
+    const parts = [];
+    if (d.range?.effectiveFromMs && d.range?.effectiveToMs) {
+      const f = new Date(d.range.effectiveFromMs).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+      const t = new Date(d.range.effectiveToMs).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+      parts.push(`<span>${esc(f)} → ${esc(t)}</span>`);
+    }
+    if (view.filtered) {
+      parts.push(`<span>${view.summary.activeChats} of ${d.summary.activeChats} chats match model filter</span>`);
+    } else if (state.allRangePreset !== 'all') {
+      parts.push(`<span>${view.summary.activeChats} of ${d.summary.totalChats} chats active</span>`);
+    } else {
+      parts.push(`<span>${d.summary.totalChats} chats indexed</span>`);
+    }
+    if (!view.filtered && d.summary.undoneSteps > 0) {
+      parts.push(`<span class="pill pill-sys" title="Undone/rewound steps still consumed real model tokens and are included in All Chats totals">incl. ${fmtExact(d.summary.undoneSteps)} rewound (${fmtTok(d.summary.undoneTokens)})</span>`);
+    }
+    patchHtmlIfChanged(metaEl, parts.join(' · '));
+  }
+
+  function renderAllModelFilterBar(view) {
+    const bar = $('all-model-filter-bar');
+    if (!bar) return;
+    const models = view.rawModels || [];
+    if (models.length < 2) {
+      bar.classList.add('hidden');
+      patchHtmlIfChanged(bar, '');
+      return;
+    }
+    bar.classList.remove('hidden');
+
+    const totalAll = models.reduce((acc, m) => acc + (m.newInput || 0) + (m.cacheRead || 0) + (m.output || 0), 0);
+    const allActive = state.allSelectedModels.size === 0;
+    const chips = [
+      `<button class="model-chip${allActive ? ' active' : ''}" type="button" data-all-model="__all__" aria-pressed="${allActive}">All (${models.length})</button>`,
+      ...models.map((m) => {
+        const tot = (m.newInput || 0) + (m.cacheRead || 0) + (m.output || 0);
+        const active = state.allSelectedModels.has(m.model);
+        const share = totalAll > 0 ? fmtShare(tot, totalAll) : '';
+        return `<button class="model-chip${active ? ' active' : ''}" type="button" data-all-model="${esc(m.model)}" aria-pressed="${active}" title="${esc(m.model)} · ${fmtExact(tot)} tokens">${esc(shortModel(m.model))}${share ? ` <span class="model-chip-pct">${share}</span>` : ''}</button>`;
+      }),
+    ];
+
+    patchHtmlIfChanged(bar, chips.join(''), () => {
+      bar.querySelectorAll('[data-all-model]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const m = btn.dataset.allModel;
+          if (m === '__all__') {
+            state.allSelectedModels.clear();
+          } else if (state.allSelectedModels.has(m)) {
+            state.allSelectedModels.delete(m);
+          } else {
+            state.allSelectedModels.add(m);
+          }
+          state.allChatLimit = ALL_CHATS_PAGE_SIZE;
+          renderAllChats();
+        });
+      });
+    });
+  }
+
+  function renderAllKpis(view) {
+    const s = view.summary;
+    const usd = view.usd;
+
+    $('all-kpi-total').textContent = fmtTok(s.totalTokensProcessed);
+    const usdPill = $('all-kpi-total-usd');
+    if (usdPill) {
+      if (usd.hasAnyPriced && !usd.isPartial) {
+        usdPill.textContent = fmtUsd(usd.totalUsd);
+        usdPill.title = `Estimated API-equivalent cost across ${view.modelsUsed.length} model(s)`;
+        usdPill.classList.remove('hidden');
+      } else if (usd.hasAnyPriced && usd.isPartial) {
+        usdPill.textContent = `~${fmtUsd(usd.totalUsd)}+`;
+        usdPill.title = `Partial estimate: missing rates for ${usd.unpricedFamilies.join(', ')}`;
+        usdPill.classList.remove('hidden');
+      } else {
+        usdPill.classList.add('hidden');
+      }
+    }
+
+    const total = s.totalTokensProcessed || 0;
+    const cPct = total > 0 ? (s.totalCacheRead / total) * 100 : 0;
+    const nPct = total > 0 ? (s.totalNewInput / total) * 100 : 0;
+    const oPct = total > 0 ? (s.totalOutput / total) * 100 : 0;
+    patchHtmlIfChanged($('all-kpi-token-bar'), total > 0
+      ? `<span class="seg-cache" style="width:${cPct.toFixed(2)}%"></span><span class="seg-new" style="width:${nPct.toFixed(2)}%"></span><span class="seg-out" style="width:${oPct.toFixed(2)}%"></span>`
+      : '');
+    $('all-kpi-total-sub').textContent = `${fmtTok(s.totalNewInput)} new · ${fmtTok(s.totalOutput)} out`;
+
+    $('all-kpi-cache').textContent = fmtPct(s.overallCacheHitRate);
+    $('all-kpi-cache').style.color = s.overallCacheHitRate != null && s.overallCacheHitRate >= 0.7 ? 'var(--ci-cache)' : '';
+    const savedStr = usd.hasAnyPriced && usd.savedUsd > 0 ? ` · saved ${fmtUsd(usd.savedUsd)}` : '';
+    $('all-kpi-cache-sub').textContent = `${fmtTok(s.totalCacheRead)} cached${savedStr}`;
+
+    $('all-kpi-chats').textContent = `${s.activeChats} chat${s.activeChats === 1 ? '' : 's'}`;
+    const threadParts = [];
+    if (!view.filtered) {
+      if (s.subagentCount > 0) threadParts.push(`+${s.subagentCount} sub`);
+      if (s.sideQuestionCount > 0) threadParts.push(`+${s.sideQuestionCount} /btw`);
+    }
+    if (s.activeChats > 0 && s.totalTokensProcessed > 0) {
+      threadParts.push(`avg ${fmtTok(s.totalTokensProcessed / s.activeChats)}/chat`);
+    }
+    $('all-kpi-chats-sub').textContent = threadParts.join(' · ') || 'No threads in window';
+
+    const stepsVal = view.filtered ? (s.modelSteps + s.compactionCount) : s.totalSteps;
+    $('all-kpi-steps').textContent = `${fmtExact(stepsVal)} ${view.filtered ? 'model steps' : 'steps'}`;
+    const actParts = [];
+    if (view.filtered) {
+      actParts.push(`${fmtExact(s.modelSteps)} resp`);
+      if (s.compactionCount > 0) actParts.push(`${s.compactionCount} compact`);
+    } else {
+      actParts.push(`${fmtExact(s.userTurns)} turns`);
+      actParts.push(`${fmtExact(s.toolCallCount)} tools`);
+      if (s.compactionCount > 0) actParts.push(`${s.compactionCount} compact`);
+      if (s.errorCount > 0) actParts.push(`${s.errorCount} err`);
+    }
+    $('all-kpi-steps-sub').textContent = actParts.join(' · ');
+  }
+
+  function renderAllTokenBreakdown(view) {
+    const body = $('all-token-breakdown-body');
+    const ratesBtn = $('btn-all-usd-rates');
+    const s = view.summary;
+    const usd = view.usd;
+    const showUsdCol = usd.hasAnyPriced;
+    const tilde = usd.isPartial ? '~' : '';
+
+    if (ratesBtn) {
+      ratesBtn.classList.toggle('active', state.allRatesOpen);
+      ratesBtn.setAttribute('aria-expanded', String(state.allRatesOpen));
+      ratesBtn.textContent = showUsdCol
+        ? `$ Rates (${usd.pricedModels}/${usd.consideredModels})`
+        : '$ Rates';
+    }
+
+    const total = s.totalTokensProcessed || 0;
+    const rawTotal = (view.rawModels || []).reduce(
+      (acc, m) => acc + (m.cacheRead || 0) + (m.newInput || 0) + (m.output || 0),
+      0
+    );
+
+    const filterNote = view.filtered
+      ? `<div style="margin-bottom:6px"><span class="filter-indicator-pill">Filtered: ${esc([...state.allSelectedModels].map(shortModel).join(', '))} (${fmtShare(total, rawTotal)} of total)<button class="filter-clear-btn" type="button" data-all-clear-model-filter title="Clear model filter">×</button></span></div>`
+      : '';
+
+    const usdHdr = showUsdCol
+      ? `<th class="num">${usd.isPartial ? `Est. USD*<span class="cell-sub-pct">${usd.pricedModels}/${usd.consideredModels} models</span>` : 'Est. USD'}</th>`
+      : '';
+
+    const rowsHtml = `
+      ${filterNote}
+      <table class="token-table">
+        <thead>
+          <tr>
+            <th>Token Type</th>
+            <th class="num">Exact Total</th>
+            <th class="num">Share</th>
+            ${usdHdr}
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><span class="token-type-cell"><i class="swatch swatch-cache"></i>Cached Read</span></td>
+            <td class="num" style="color:var(--ci-cache)">${fmtExact(s.totalCacheRead)}</td>
+            <td class="num token-share-muted">${fmtShare(s.totalCacheRead, total)}</td>
+            ${showUsdCol ? `<td class="num usd-val">${tilde}${fmtUsd(usd.cacheUsd)}</td>` : ''}
+          </tr>
+          <tr>
+            <td><span class="token-type-cell"><i class="swatch swatch-new"></i>New Input</span></td>
+            <td class="num" style="color:var(--ci-new)">${fmtExact(s.totalNewInput)}</td>
+            <td class="num token-share-muted">${fmtShare(s.totalNewInput, total)}</td>
+            ${showUsdCol ? `<td class="num usd-val">${tilde}${fmtUsd(usd.newUsd)}</td>` : ''}
+          </tr>
+          <tr>
+            <td><span class="token-type-cell"><i class="swatch swatch-out"></i>Output</span></td>
+            <td class="num" style="color:var(--ci-out)">${fmtExact(s.totalOutput)}</td>
+            <td class="num token-share-muted">${fmtShare(s.totalOutput, total)}</td>
+            ${showUsdCol ? `<td class="num usd-val">${tilde}${fmtUsd(usd.outUsd)}</td>` : ''}
+          </tr>
+          <tr class="total-row">
+            <td><span class="token-type-cell"><i class="swatch swatch-total"></i>Total</span></td>
+            <td class="num">${fmtExact(total)}</td>
+            <td class="num token-share-muted">${view.filtered ? fmtShare(total, rawTotal) : (total > 0 ? '100%' : '—')}</td>
+            ${showUsdCol ? `<td class="num usd-val" title="${usd.isPartial ? `Partial estimate covering ${fmtShare(usd.pricedTokens, usd.consideredTokens)} of tokens (${usd.pricedModels}/${usd.consideredModels} models)` : 'Estimated total USD based on your configured rates'}">${tilde}${fmtUsd(usd.totalUsd)}</td>` : ''}
+          </tr>
+        </tbody>
+      </table>
+    `;
+
+    const stripParts = [];
+    if (showUsdCol && usd.savedUsd > 0.0001) {
+      stripParts.push(`
+        <div class="usd-savings-strip">
+          <span>Context caching saved est. <strong>${tilde}${fmtUsd(usd.savedUsd)}</strong> vs. uncached input</span>
+          <span>${usd.isPartial ? `Across ${usd.pricedModels}/${usd.consideredModels} priced models` : 'Est. from your $/1M rates'}</span>
+        </div>
+      `);
+    }
+    if (showUsdCol && usd.isPartial) {
+      const missingList = usd.unpricedFamilies.slice(0, 3).join(', ') + (usd.unpricedFamilies.length > 3 ? ` +${usd.unpricedFamilies.length - 3}` : '');
+      stripParts.push(`
+        <div class="usd-unconfigured-strip">
+          <span>*Partial est. covers <strong>${fmtShare(usd.pricedTokens, usd.consideredTokens)}</strong> of tokens — missing rate for ${esc(missingList || 'unconfigured model')}.</span>
+          <button class="mini-btn" type="button" data-all-open-rates="${esc(usd.unpricedFamilies[0] || '')}">Set rate</button>
+        </div>
+      `);
+    } else if (!showUsdCol && view.rawModels.length > 0 && !state.allRatesOpen) {
+      stripParts.push(`
+        <div class="usd-unconfigured-strip">
+          <span>Set $/1M token rates per model to see estimated USD cost &amp; cache savings.</span>
+          <button class="mini-btn" type="button" data-all-open-rates="${esc(usd.unpricedFamilies[0] || '')}">Configure $ rates</button>
+        </div>
+      `);
+    }
+    const usdStripHtml = stripParts.join('');
+
+    let modelsHtml = '';
+    const allModels = view.rawModels || [];
+    if (allModels.length >= 1) {
+      const openModels = state.allModelsOpen !== null ? state.allModelsOpen : allModels.length > 1;
+      const allModelsUsd = computeModelsUsdSummary(allModels);
+      let sumCache = 0;
+      let sumNew = 0;
+      let sumOut = 0;
+      let sumAllUsd = 0;
+      let anyModelUsd = false;
+      for (const m of allModels) {
+        sumCache += m.cacheRead || 0;
+        sumNew += m.newInput || 0;
+        sumOut += m.output || 0;
+        const mEst = allModelsUsd.perModel.get(m.model);
+        if (mEst) {
+          anyModelUsd = true;
+          sumAllUsd += mEst.totalUsd;
+        }
+      }
+      const sumTotal = sumCache + sumNew + sumOut;
+
+      const mRows = allModels.map((m) => {
+        const mCache = m.cacheRead || 0;
+        const mNew = m.newInput || 0;
+        const mOut = m.output || 0;
+        const mTot = mCache + mNew + mOut;
+        const pctTotal = sumTotal > 0 ? (mTot / sumTotal) * 100 : 0;
+        const mEst = allModelsUsd.perModel.get(m.model);
+        const rowCls = allModels.length > 1
+          ? ('model-row' + (view.filtered ? (state.allSelectedModels.has(m.model) ? ' selected' : ' dimmed') : ''))
+          : '';
+        const clickAttr = allModels.length > 1 ? ` data-all-model-row="${esc(m.model)}"` : '';
+        const famKey = modelRateKey(m.model);
+        const usdCell = anyModelUsd
+          ? `<td class="num usd-val${mEst ? '' : ' muted'}">${mEst ? `${fmtUsd(mEst.totalUsd)}<span class="cell-sub-pct">${fmtShare(mEst.totalUsd, sumAllUsd)}</span>` : `<button class="mini-btn" type="button" data-all-open-rates="${esc(famKey)}" title="Set $/1M rate for ${esc(famKey)}">Set</button>`}</td>`
+          : '';
+        return `
+          <tr class="${rowCls}"${clickAttr} title="${allModels.length > 1 ? `Click to filter by ${esc(m.model)}` : esc(m.model)}">
+            <td class="model-name-cell">${esc(shortModel(m.model))}</td>
+            <td class="num token-share-muted">
+              ${fmtExact(m.steps)}
+              ${m.compactions > 0 ? `<span class="cell-sub-pct">${m.compactions} compact</span>` : ''}
+            </td>
+            <td class="num" style="color:var(--ci-cache)">
+              ${fmtExact(mCache)}
+              <span class="cell-sub-pct">${fmtShare(mCache, sumCache)}</span>
+            </td>
+            <td class="num" style="color:var(--ci-new)">
+              ${fmtExact(mNew)}
+              <span class="cell-sub-pct">${fmtShare(mNew, sumNew)}</span>
+            </td>
+            <td class="num" style="color:var(--ci-out)">
+              ${fmtExact(mOut)}
+              <span class="cell-sub-pct">${fmtShare(mOut, sumOut)}</span>
+            </td>
+            <td class="num">
+              <strong>${fmtExact(mTot)}</strong>
+              <span class="cell-sub-pct">${fmtShare(mTot, sumTotal)}</span>
+              <span class="share-bar-track"><span class="share-bar-fill" style="width:${pctTotal.toFixed(1)}%"></span></span>
+            </td>
+            ${usdCell}
+          </tr>
+        `;
+      }).join('');
+
+      const hint = allModels.length > 1 ? ' · click a row to filter' : '';
+      modelsHtml = `
+        <details class="model-breakdown-details" data-all-models-details ${openModels ? 'open' : ''}>
+          <summary>By Model (${allModels.length} model${allModels.length === 1 ? '' : 's'}${hint})</summary>
+          <div class="model-table-wrap">
+            <table class="token-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th class="num">Steps</th>
+                  <th class="num">Cached<span class="cell-sub-pct">% of cached</span></th>
+                  <th class="num">New<span class="cell-sub-pct">% of new</span></th>
+                  <th class="num">Out<span class="cell-sub-pct">% of out</span></th>
+                  <th class="num">Total<span class="cell-sub-pct">% of all</span></th>
+                  ${anyModelUsd ? '<th class="num">Est. USD<span class="cell-sub-pct">% of cost</span></th>' : ''}
+                </tr>
+              </thead>
+              <tbody>${mRows}</tbody>
+            </table>
+          </div>
+        </details>
+      `;
+    }
+
+    const totalUsdLabel = showUsdCol
+      ? (usd.isPartial ? `~${fmtUsd(usd.totalUsd)}+` : fmtUsd(usd.totalUsd))
+      : '';
+
+    const lines = [
+      `All Chats (${state.allRangePreset}) · ${s.activeChats} chats`,
+      `Cached Read: ${fmtExact(s.totalCacheRead)} (${fmtShare(s.totalCacheRead, total)})${showUsdCol ? ` · ${tilde}${fmtUsd(usd.cacheUsd)}` : ''}`,
+      `New Input:   ${fmtExact(s.totalNewInput)} (${fmtShare(s.totalNewInput, total)})${showUsdCol ? ` · ${tilde}${fmtUsd(usd.newUsd)}` : ''}`,
+      `Output:      ${fmtExact(s.totalOutput)} (${fmtShare(s.totalOutput, total)})${showUsdCol ? ` · ${tilde}${fmtUsd(usd.outUsd)}` : ''}`,
+      `Total:       ${fmtExact(total)}${showUsdCol ? ` · ${totalUsdLabel}` : ''}`,
+    ];
+    if (showUsdCol && usd.savedUsd > 0.0001) {
+      lines.push(`Est. Cache Savings: ${tilde}${fmtUsd(usd.savedUsd)}`);
+    }
+    if (view.modelsUsed.length > 0) {
+      lines.push('', 'By Model:');
+      for (const m of view.modelsUsed) {
+        const mTot = (m.newInput || 0) + (m.cacheRead || 0) + (m.output || 0);
+        const mEst = estimateTokensUsd(m.model, m.cacheRead, m.newInput, m.output);
+        lines.push(`  ${m.model}: ${fmtExact(mTot)} (${fmtShare(mTot, total)})${mEst ? ` · ${fmtUsd(mEst.totalUsd)}` : ''}`);
+      }
+    }
+    lastAllBreakdownText = lines.join('\n');
+
+    patchHtmlIfChanged(body, rowsHtml + usdStripHtml + modelsHtml, (el) => {
+      el.querySelector('[data-all-models-details]')?.addEventListener('toggle', (ev) => {
+        state.allModelsOpen = ev.target.open;
+      });
+      el.querySelector('[data-all-clear-model-filter]')?.addEventListener('click', () => {
+        state.allSelectedModels.clear();
+        state.allChatLimit = ALL_CHATS_PAGE_SIZE;
+        renderAllChats();
+      });
+      el.querySelectorAll('[data-all-model-row]').forEach((row) => {
+        row.addEventListener('click', () => {
+          const m = row.dataset.allModelRow;
+          if (state.allSelectedModels.has(m)) state.allSelectedModels.delete(m);
+          else state.allSelectedModels.add(m);
+          state.allChatLimit = ALL_CHATS_PAGE_SIZE;
+          renderAllChats();
+        });
+      });
+      el.querySelectorAll('[data-all-open-rates]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          toggleAllRatesEditor(true, btn.dataset.allOpenRates || '');
+        });
+      });
+    });
+  }
+
+  function renderAllUsageChart(view) {
+    const svg = $('all-usage-chart');
+    const emptyEl = $('all-chart-empty');
+    const legendEl = $('all-chart-legend');
+    const granEl = $('all-chart-granularity');
+    if (!svg) return;
+
+    const metric = state.allChartMetric;
+    document.querySelectorAll('#all-chart-metric-toggle [data-all-metric]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.allMetric === metric);
+    });
+
+    const gran = view.range?.granularity || 'day';
+    const granLabel = gran === '15m' ? '15m buckets'
+      : gran === '1h' ? 'Hourly'
+        : gran === 'day' ? 'Daily' : 'Weekly';
+    if (granEl) granEl.textContent = granLabel;
+
+    if (legendEl) {
+      patchHtmlIfChanged(legendEl, metric === 'usd'
+        ? '<span><i class="swatch swatch-cache"></i>Est. USD</span>'
+        : '<span><i class="swatch swatch-cache"></i>Cached</span><span><i class="swatch swatch-new"></i>New</span><span><i class="swatch swatch-out"></i>Out</span>');
+    }
+
+    const buckets = view.buckets || [];
+    const hasData = buckets.some((b) => (metric === 'usd' ? (b.usd?.hasAnyPriced && b.usd.totalUsd > 0) : b.totalTokens > 0));
+    if (!hasData || buckets.length === 0) {
+      svg.innerHTML = '';
+      svg.classList.add('hidden');
+      if (emptyEl) {
+        if (metric === 'usd' && !view.usd.hasAnyPriced) {
+          emptyEl.textContent = 'Configure $ rates above to plot Est. USD over time.';
+        } else if (metric === 'usd' && view.usd.hasAnyPriced && view.summary.totalTokensProcessed > 0) {
+          emptyEl.textContent = 'Est. USD is $0.00 across this range (configured rates are $0).';
+        } else {
+          emptyEl.textContent = 'No usage in this time range.';
+        }
+        emptyEl.classList.remove('hidden');
+      }
+      allChartCtx = null;
+      return;
+    }
+
+    svg.classList.remove('hidden');
+    emptyEl?.classList.add('hidden');
+
+    const wrap = $('all-chart-wrap');
+    const W = Math.max(260, Math.round((wrap?.clientWidth || 340)));
+    const H = 174;
+    const padL = metric === 'usd' ? 50 : 46;
+    const padR = 10;
+    const padT = 14;
+    const padB = 26;
+    const plotW = Math.max(40, W - padL - padR);
+    const plotH = H - padT - padB;
+
+    let maxVal = 0;
+    for (const b of buckets) {
+      const v = metric === 'usd' ? (b.usd?.hasAnyPriced ? b.usd.totalUsd : 0) : b.totalTokens;
+      if (v > maxVal) maxVal = v;
+    }
+    if (maxVal <= 0) maxVal = 1;
+
+    const yFor = (val) => padT + plotH - (val / maxVal) * plotH;
+    const fmtY = (val) => (metric === 'usd' ? fmtUsd(val) : fmtTok(val));
+
+    const parts = [];
+    // Horizontal gridlines
+    for (const frac of [0, 0.5, 1]) {
+      const v = maxVal * frac;
+      const y = yFor(v);
+      parts.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--ci-grid)" stroke-width="1" />`);
+      parts.push(`<text x="${padL - 6}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="var(--ci-fg-muted)" font-size="10" font-family="var(--ci-font-mono)">${esc(fmtY(v))}</text>`);
+    }
+
+    const n = buckets.length;
+    const slotW = plotW / n;
+    const gap = Math.min(4, Math.max(1, slotW * 0.18));
+    const barW = Math.min(56, Math.max(2, slotW - gap));
+
+    for (let i = 0; i < n; i++) {
+      const b = buckets[i];
+      const x = padL + i * slotW + (slotW - barW) / 2;
+      if (metric === 'usd') {
+        const val = b.usd?.hasAnyPriced ? b.usd.totalUsd : 0;
+        if (val > 0) {
+          const h = Math.max(1.5, (val / maxVal) * plotH);
+          const y = Math.max(padT, padT + plotH - h);
+          const opacity = b.usd?.isPartial ? '0.68' : '0.92';
+          parts.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${(padT + plotH - y).toFixed(1)}" rx="1.5" fill="var(--ci-cache)" opacity="${opacity}" />`);
+        }
+      } else if (b.totalTokens > 0) {
+        let cum = 0;
+        const segs = [
+          { v: b.cacheRead, color: 'var(--ci-cache)' },
+          { v: b.newInput, color: 'var(--ci-new)' },
+          { v: b.output, color: 'var(--ci-out)' },
+        ];
+        for (const seg of segs) {
+          if (seg.v <= 0) continue;
+          const yBottom = yFor(cum);
+          cum += seg.v;
+          const yTop = Math.max(padT, Math.min(yBottom - 0.8, yFor(cum)));
+          const h = Math.max(0.8, yBottom - yTop);
+          parts.push(`<rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${seg.color}" />`);
+        }
+      }
+    }
+
+    // X-axis labels (up to 5 evenly spaced labels)
+    const maxLabels = Math.min(n, Math.max(2, Math.floor(plotW / 62)));
+    const labelIndices = new Set([0, n - 1]);
+    if (maxLabels > 2 && n > 2) {
+      for (let k = 1; k < maxLabels - 1; k++) {
+        labelIndices.add(Math.round((k * (n - 1)) / (maxLabels - 1)));
+      }
+    }
+    for (const idx of [...labelIndices].sort((a, b) => a - b)) {
+      const cx = padL + (idx + 0.5) * slotW;
+      const anchor = n === 1 ? 'middle' : (idx === 0 ? 'start' : idx === n - 1 ? 'end' : 'middle');
+      const lx = n === 1 ? cx : (idx === 0 ? padL : idx === n - 1 ? W - padR : cx);
+      parts.push(`<text x="${lx.toFixed(1)}" y="${(H - 6).toFixed(1)}" text-anchor="${anchor}" fill="var(--ci-fg-muted)" font-size="10" font-family="var(--ci-font-mono)">${esc(fmtBucketLabel(buckets[idx].startMs, gran))}</text>`);
+    }
+
+    // Hover highlight rect
+    parts.push(`<rect id="all-chart-hover-band" class="hidden" x="0" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" fill="var(--ci-primary)" opacity="0.12" pointer-events="none" />`);
+
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.innerHTML = parts.join('');
+    allChartCtx = { buckets, gran, metric, W, H, padL, padR, padT, plotW, plotH, slotW };
+  }
+
+  function showAllChartTooltip(idx, clientX, clientY) {
+    const ctx = allChartCtx;
+    const tooltip = $('chart-tooltip');
+    if (!ctx || !tooltip || idx < 0 || idx >= ctx.buckets.length) {
+      tooltip?.classList.add('hidden');
+      return;
+    }
+    const b = ctx.buckets[idx];
+    const band = $('all-chart-hover-band');
+    if (band) {
+      band.setAttribute('x', (ctx.padL + idx * ctx.slotW).toFixed(1));
+      band.classList.remove('hidden');
+    }
+
+    const totIn = b.cacheRead + b.newInput;
+    const hitRate = totIn > 0 ? b.cacheRead / totIn : null;
+    const usdStr = b.usd?.hasAnyPriced ? `${b.usd.isPartial ? '~' : ''}${fmtUsd(b.usd.totalUsd)}${b.usd.isPartial ? '+' : ''}` : '';
+    const subParts = [];
+    if (b.chatCount != null) subParts.push(`${b.chatCount} chat${b.chatCount === 1 ? '' : 's'}`);
+    subParts.push(`${fmtExact(b.modelSteps)} steps`);
+    if (b.compactions > 0) subParts.push(`${b.compactions} compact`);
+
+    const topModels = (b.byModel || []).slice(0, 3).map((m) => {
+      const mt = (m.newInput || 0) + (m.cacheRead || 0) + (m.output || 0);
+      return `<div class="tt-row"><span>${esc(shortModel(m.model))}</span><span>${fmtTok(mt)}</span></div>`;
+    }).join('');
+
+    tooltip.innerHTML = `
+      <div class="tt-title">${esc(fmtBucketRangeTitle(b, ctx.gran))}</div>
+      <div class="tt-sub">${esc(subParts.join(' · '))}</div>
+      <div class="tt-row"><span>Total tokens</span><strong>${fmtExact(b.totalTokens)}</strong></div>
+      <div class="tt-row"><span style="color:var(--ci-cache)">Cached read</span><span>${fmtExact(b.cacheRead)}</span></div>
+      <div class="tt-row"><span style="color:var(--ci-new)">New input</span><span>${fmtExact(b.newInput)}</span></div>
+      <div class="tt-row"><span style="color:var(--ci-out)">Output</span><span>${fmtExact(b.output)}</span></div>
+      <div class="tt-row"><span>Cache hit</span><span>${fmtPct(hitRate)}</span></div>
+      ${usdStr ? `<div class="tt-row"><span>Est. USD</span><strong>${esc(usdStr)}</strong></div>` : ''}
+      ${topModels ? `<div style="margin-top:4px;padding-top:4px;border-top:1px solid var(--ci-line)">${topModels}</div>` : ''}
+    `;
+    tooltip.classList.remove('hidden');
+
+    const vw = window.innerWidth || document.documentElement.clientWidth || 400;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 600;
+    const pad = 8;
+    const offset = 14;
+    const ttW = tooltip.offsetWidth || 220;
+    const ttH = tooltip.offsetHeight || 160;
+    let left = clientX + offset;
+    if (left + ttW > vw - pad) left = clientX - ttW - offset;
+    left = Math.max(pad, Math.min(vw - ttW - pad, left));
+    let top = clientY - 18;
+    if (top + ttH > vh - pad) top = clientY - ttH - 12;
+    top = Math.max(pad, Math.min(vh - ttH - pad, top));
+    tooltip.style.left = `${Math.round(left)}px`;
+    tooltip.style.top = `${Math.round(top)}px`;
+  }
+
+  function hideAllChartHover() {
+    $('chart-tooltip')?.classList.add('hidden');
+    $('all-chart-hover-band')?.classList.add('hidden');
+  }
+
+  $('all-usage-chart')?.addEventListener('pointermove', (ev) => {
+    if (!allChartCtx) return;
+    const svg = $('all-usage-chart');
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+    const sx = ((ev.clientX - rect.left) / rect.width) * allChartCtx.W;
+    if (sx < allChartCtx.padL || sx > allChartCtx.W - allChartCtx.padR) {
+      hideAllChartHover();
+      return;
+    }
+    const idx = Math.floor((sx - allChartCtx.padL) / allChartCtx.slotW);
+    if (idx >= 0 && idx < allChartCtx.buckets.length) {
+      showAllChartTooltip(idx, ev.clientX, ev.clientY);
+    }
+  });
+  $('all-usage-chart')?.addEventListener('pointerleave', hideAllChartHover);
+
+  function renderAllChatsList(view) {
+    const listEl = $('all-chats-list');
+    const countEl = $('all-list-count');
+    const footerEl = $('all-chats-footer');
+    if (!listEl) return;
+
+    document.querySelectorAll('#all-sort-group [data-all-sort]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.allSort === state.allSort);
+    });
+
+    const q = state.allSearch.trim().toLowerCase();
+    let list = view.chats;
+    if (q) {
+      list = list.filter((c) => {
+        if ((c.title || '').toLowerCase().includes(q)) return true;
+        if ((c.promptFull || '').toLowerCase().includes(q)) return true;
+        if ((c.conversationId || '').toLowerCase().includes(q)) return true;
+        if ((c.modelsUsed || []).some((m) => (m.model || '').toLowerCase().includes(q))) return true;
+        return false;
+      });
+    }
+
+    const sorted = [...list].sort((a, b) => {
+      if (state.allSort === 'tokens') {
+        return (b.totalTokensProcessed - a.totalTokensProcessed) || (b.windowLastMs - a.windowLastMs);
+      }
+      if (state.allSort === 'usd') {
+        const ua = a.usd?.hasAnyPriced ? a.usd.totalUsd : -1;
+        const ub = b.usd?.hasAnyPriced ? b.usd.totalUsd : -1;
+        return (ub - ua) || (b.totalTokensProcessed - a.totalTokensProcessed);
+      }
+      if (state.allSort === 'steps') {
+        const sa = view.filtered ? (a.modelSteps + a.compactionCount) : a.totalSteps;
+        const sb = view.filtered ? (b.modelSteps + b.compactionCount) : b.totalSteps;
+        return (sb - sa) || (b.totalTokensProcessed - a.totalTokensProcessed);
+      }
+      return (b.windowLastMs - a.windowLastMs) || (b.totalTokensProcessed - a.totalTokensProcessed);
+    });
+
+    if (countEl) countEl.textContent = String(sorted.length);
+
+    if (sorted.length === 0) {
+      patchHtmlIfChanged(listEl, '<div class="muted-note">No chats match the current filters.</div>');
+      footerEl?.classList.add('hidden');
+      return;
+    }
+
+    const hostId = activeHostConvId();
+    const visible = sorted.slice(0, state.allChatLimit);
+    const html = visible.map((c) => {
+      const id = c.conversationId;
+      const isOpen = state.allExpandedChats.has(id);
+      const isCurrent = Boolean(hostId && hostId === id);
+      const isViewing = Boolean(state.overrideConvId && state.overrideConvId === id);
+      const usdBadge = c.usd?.hasAnyPriced
+        ? `<span class="pill pill-usd">${c.usd.isPartial ? '~' : ''}${fmtUsd(c.usd.totalUsd)}${c.usd.isPartial ? '+' : ''}</span>`
+        : '';
+
+      const badges = [
+        `<span class="pill pill-mono">${esc(shortId(id))}</span>`,
+        isCurrent ? '<span class="pill pill-cache">current</span>' : '',
+        isViewing ? '<span class="pill pill-model">viewing</span>' : '',
+        c.isOrphanBtw ? '<span class="pill pill-btw">/btw</span>' : '',
+        c.latestModel ? `<span class="pill pill-mono" title="${esc(c.latestModel)}">${esc(shortModel(c.latestModel))}</span>` : '',
+        c.subagentCount > 0 ? `<span class="pill pill-nested">+${c.subagentCount} sub</span>` : '',
+        c.sideQuestionCount > 0 ? `<span class="pill pill-btw">+${c.sideQuestionCount} /btw</span>` : '',
+      ].filter(Boolean).join('');
+
+      const metricParts = [
+        `<strong>${fmtTok(c.totalTokensProcessed)}</strong>`,
+        usdBadge,
+        c.overallCacheHitRate != null ? `<span style="color:var(--ci-cache)">${fmtPct(c.overallCacheHitRate)} hit</span>` : '',
+        `<span>${fmtExact(view.filtered ? (c.modelSteps + c.compactionCount) : c.totalSteps)} steps</span>`,
+        c.compactionCount > 0 ? `<span style="color:var(--ci-cp)">${c.compactionCount} compact</span>` : '',
+      ].filter(Boolean).join(' · ');
+
+      let drawerHtml = '';
+      if (isOpen) {
+        const modelsMini = (c.modelsUsed || []).map((m) => {
+          const mt = (m.newInput || 0) + (m.cacheRead || 0) + (m.output || 0);
+          const mi = (m.newInput || 0) + (m.cacheRead || 0);
+          const mEst = estimateTokensUsd(m.model, m.cacheRead, m.newInput, m.output);
+          return `
+            <div class="chat-model-line">
+              <span><strong>${esc(shortModel(m.model))}</strong> · ${fmtExact(m.steps)} steps${m.compactions > 0 ? ` · ${m.compactions} compact` : ''}</span>
+              <span>${fmtExact(mt)} (${mi > 0 ? fmtPct(m.cacheRead / mi) : '—'})${mEst ? ` · <strong>${fmtUsd(mEst.totalUsd)}</strong>` : ''}</span>
+            </div>
+          `;
+        }).join('');
+
+        const spanStr = c.windowFirstTimestamp && c.windowLastTimestamp
+          ? `${fmtDateTime(c.windowFirstTimestamp)} → ${fmtDateTime(c.windowLastTimestamp)}`
+          : fmtDateTime(c.windowLastTimestamp || c.lastTimestamp);
+
+        drawerHtml = `
+          <div class="chat-row-drawer">
+            ${c.promptFull ? `<div class="chat-prompt-box">${esc(c.promptFull)}</div>` : ''}
+            <div class="drawer-grid">
+              <div class="drawer-stat"><div class="drawer-stat-k">Cached Read</div><div class="drawer-stat-v" style="color:var(--ci-cache)">${fmtExact(c.totalCacheRead)}</div></div>
+              <div class="drawer-stat"><div class="drawer-stat-k">New Input</div><div class="drawer-stat-v" style="color:var(--ci-new)">${fmtExact(c.totalNewInput)}</div></div>
+              <div class="drawer-stat"><div class="drawer-stat-k">Output</div><div class="drawer-stat-v" style="color:var(--ci-out)">${fmtExact(c.totalOutput)}</div></div>
+              <div class="drawer-stat"><div class="drawer-stat-k">Total</div><div class="drawer-stat-v">${fmtExact(c.totalTokensProcessed)}</div></div>
+              <div class="drawer-stat"><div class="drawer-stat-k">Cache Hit</div><div class="drawer-stat-v">${fmtPct(c.overallCacheHitRate)}</div></div>
+              ${c.usd?.hasAnyPriced ? `<div class="drawer-stat"><div class="drawer-stat-k">Est. USD</div><div class="drawer-stat-v">${c.usd.isPartial ? '~' : ''}${fmtUsd(c.usd.totalUsd)}${c.usd.isPartial ? '+' : ''}</div></div>` : ''}
+            </div>
+            <div class="muted-note">${esc(spanStr)}${!view.filtered && c.undoneSteps > 0 ? ` · incl. ${c.undoneSteps} rewound (${fmtTok(c.undoneTokens)})` : ''}</div>
+            ${modelsMini ? `<div class="chat-models-mini">${modelsMini}</div>` : ''}
+            <div class="drawer-actions">
+              <button class="primary-btn" type="button" data-inspect-chat="${esc(id)}">${isCurrent ? 'Open active chat' : 'Inspect chat'}</button>
+              <button class="secondary-btn" type="button" data-copy-chat-id="${esc(id)}">Copy ID</button>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="chat-row-card${isCurrent ? ' current-chat' : ''}${isOpen ? ' expanded' : ''}" data-chat-card="${esc(id)}">
+          <button class="chat-row-summary" type="button" data-toggle-chat="${esc(id)}" aria-expanded="${isOpen}">
+            <div class="chat-row-head">
+              <div class="chat-row-badges">${badges}</div>
+              <span class="chat-row-time" title="${esc(fmtDateTime(c.windowLastTimestamp || c.lastTimestamp))}">${esc(fmtRelativeShort(c.windowLastTimestamp || c.lastTimestamp))}</span>
+            </div>
+            <div class="chat-row-title">${esc(c.title)}</div>
+            <div class="chat-row-metrics">${metricParts}</div>
+          </button>
+          ${drawerHtml}
+        </div>
+      `;
+    }).join('');
+
+    patchHtmlIfChanged(listEl, html);
+
+    if (footerEl) {
+      if (sorted.length > visible.length) {
+        footerEl.classList.remove('hidden');
+        const btn = $('btn-all-load-more');
+        if (btn) btn.textContent = `Show more chats (${sorted.length - visible.length} remaining)`;
+      } else {
+        footerEl.classList.add('hidden');
+      }
+    }
+  }
+
+  // Delegated click handler on #all-chats-list (never holds stale view/sorted closures).
+  $('all-chats-list')?.addEventListener('click', (ev) => {
+    const toggleBtn = ev.target.closest?.('[data-toggle-chat]');
+    if (toggleBtn) {
+      const id = toggleBtn.dataset.toggleChat;
+      if (state.allExpandedChats.has(id)) state.allExpandedChats.delete(id);
+      else state.allExpandedChats.add(id);
+      if (state.allChatsData) renderAllChatsList(computeAllChatsView(state.allChatsData));
+      return;
+    }
+    const inspectBtn = ev.target.closest?.('[data-inspect-chat]');
+    if (inspectBtn) {
+      const id = inspectBtn.dataset.inspectChat;
+      const row = (state.allChatsData?.chats || []).find((x) => x.conversationId === id);
+      inspectChatById(id, row?.title || '');
+      return;
+    }
+    const copyBtn = ev.target.closest?.('[data-copy-chat-id]');
+    if (copyBtn) {
+      copyText(copyBtn.dataset.copyChatId, copyBtn);
+    }
+  });
+
+  function renderAllChats() {
+    const note = $('all-status-note');
+    const body = $('all-chats-body');
+    const d = state.allChatsData;
+
+    if (state.allChatsError && !d) {
+      if (note) {
+        note.textContent = `Error: ${state.allChatsError}`;
+        note.classList.remove('hidden');
+      }
+      body?.classList.add('hidden');
+      renderAllRangeBar(null, null);
+      return;
+    }
+
+    if (!d || !d.summary) {
+      renderAllRangeBar(null, null);
+      return;
+    }
+
+    note?.classList.add('hidden');
+    body?.classList.remove('hidden');
+
+    const view = computeAllChatsView(d);
+    const badge = $('badge-all-chats');
+    if (badge) {
+      badge.textContent = String(view.summary.activeChats || 0);
+      badge.classList.remove('hidden');
+    }
+    renderAllRangeBar(d, view);
+    renderAllModelFilterBar(view);
+    renderAllKpis(view);
+    renderAllTokenBreakdown(view);
+    if (state.allRatesOpen && !isEditingRateInput()) {
+      renderRatesEditor(state.data, '', 'all-rates-editor-panel');
+    }
+    if (state.activeTab === 'all-chats') {
+      state.allChartDirty = false;
+      renderAllUsageChart(view);
+    } else {
+      state.allChartDirty = true;
+    }
+    renderAllChatsList(view);
+  }
+
+  // All Chats controls wiring
+  document.querySelectorAll('#all-range-presets [data-all-range]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const preset = btn.dataset.allRange;
+      state.allRangePreset = preset;
+      if (preset === 'custom') {
+        const now = Date.now();
+        if (!state.allCustomFrom) state.allCustomFrom = toDatetimeLocalValue(now - 7 * 86_400_000);
+        if (!state.allCustomTo) state.allCustomTo = toDatetimeLocalValue(now);
+        const fInp = $('all-from-input');
+        const tInp = $('all-to-input');
+        if (fInp) fInp.value = state.allCustomFrom;
+        if (tInp) tInp.value = state.allCustomTo;
+      }
+      saveAllChatsPrefs();
+      state.allChatLimit = ALL_CHATS_PAGE_SIZE;
+      state.allChatsEtag = '';
+      if (state.allChatsData) renderAllRangeBar(state.allChatsData, computeAllChatsView(state.allChatsData));
+      if (preset !== 'custom' || (state.allCustomFrom || state.allCustomTo)) {
+        fetchAllChats(true);
+      }
+    });
+  });
+
+  function applyCustomAllRange() {
+    let fromVal = $('all-from-input')?.value || '';
+    let toVal = $('all-to-input')?.value || '';
+    if (fromVal && toVal) {
+      const fMs = Date.parse(fromVal);
+      const tMs = Date.parse(toVal);
+      if (Number.isFinite(fMs) && Number.isFinite(tMs) && fMs > tMs) {
+        const tmp = fromVal;
+        fromVal = toVal;
+        toVal = tmp;
+        if ($('all-from-input')) $('all-from-input').value = fromVal;
+        if ($('all-to-input')) $('all-to-input').value = toVal;
+      }
+    }
+    state.allCustomFrom = fromVal;
+    state.allCustomTo = toVal;
+    state.allRangePreset = 'custom';
+    saveAllChatsPrefs();
+    state.allChatLimit = ALL_CHATS_PAGE_SIZE;
+    state.allChatsEtag = '';
+    fetchAllChats(true);
+  }
+
+  $('btn-all-apply-custom')?.addEventListener('click', applyCustomAllRange);
+  for (const id of ['all-from-input', 'all-to-input']) {
+    $(id)?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') applyCustomAllRange();
+    });
+  }
+
+  document.querySelectorAll('#all-chart-metric-toggle [data-all-metric]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.allChartMetric = btn.dataset.allMetric === 'usd' ? 'usd' : 'tokens';
+      saveAllChatsPrefs();
+      if (state.allChatsData) renderAllUsageChart(computeAllChatsView(state.allChatsData));
+    });
+  });
+
+  document.querySelectorAll('#all-sort-group [data-all-sort]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.allSort = btn.dataset.allSort;
+      saveAllChatsPrefs();
+      state.allChatLimit = ALL_CHATS_PAGE_SIZE;
+      if (state.allChatsData) renderAllChatsList(computeAllChatsView(state.allChatsData));
+    });
+  });
+
+  $('all-chat-search')?.addEventListener('input', (ev) => {
+    state.allSearch = ev.target.value;
+    state.allChatLimit = ALL_CHATS_PAGE_SIZE;
+    if (state.allChatsData) renderAllChatsList(computeAllChatsView(state.allChatsData));
+  });
+
+  $('btn-all-load-more')?.addEventListener('click', () => {
+    state.allChatLimit += ALL_CHATS_PAGE_SIZE;
+    if (state.allChatsData) renderAllChatsList(computeAllChatsView(state.allChatsData));
+  });
+
+  $('btn-all-usd-rates')?.addEventListener('click', () => toggleAllRatesEditor());
+  $('btn-all-copy-tokens')?.addEventListener('click', (ev) => {
+    if (lastAllBreakdownText) copyText(lastAllBreakdownText, ev.currentTarget);
+  });
+
+  window.addEventListener('resize', () => {
+    if (state.activeTab === 'all-chats' && state.allChatsData) {
+      renderAllUsageChart(computeAllChatsView(state.allChatsData));
+    }
+  });
+
+  // Restore saved custom date inputs on load
+  if ($('all-from-input') && state.allCustomFrom) $('all-from-input').value = state.allCustomFrom;
+  if ($('all-to-input') && state.allCustomTo) $('all-to-input').value = state.allCustomTo;
 
   // Boot
   Promise.all([loadRatesFromDisk(true), poll(true)]).then(schedulePoll);

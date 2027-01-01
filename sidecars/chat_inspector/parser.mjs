@@ -770,3 +770,177 @@ export function summarizeSideQuestion(convId, parsed) {
     steps: activeSteps,
   };
 }
+
+/**
+ * Extracts a compact, low-memory digest of a `transcript.jsonl` file for
+ * cross-chat global aggregation, exact step-level time filtering, and `/btw`
+ * parent matching. Keeps rewind/undone detection and CHECKPOINT model
+ * attribution identical to `parseTranscript`.
+ */
+export function extractTranscriptDigest(rawText) {
+  const lines = typeof rawText === 'string' && rawText.length > 0
+    ? rawText.split(/\r?\n/)
+    : [];
+
+  // Pass 1: Parse JSONL lines and detect undo/rewind branches via backward step_index jumps.
+  const rawEntries = [];
+  const activeStack = [];
+  const rewindBeforeLine = new Set();
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let step;
+    try {
+      step = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!step || typeof step !== 'object') continue;
+
+    const stepIndex = Number.isInteger(step.step_index) ? step.step_index : i;
+    const entry = { lineIndex: i, step, stepIndex, undone: false };
+
+    if (activeStack.length > 0 && activeStack[activeStack.length - 1].stepIndex >= stepIndex) {
+      while (activeStack.length > 0 && activeStack[activeStack.length - 1].stepIndex >= stepIndex) {
+        activeStack.pop().undone = true;
+      }
+      rewindBeforeLine.add(i);
+    }
+
+    activeStack.push(entry);
+    rawEntries.push(entry);
+  }
+
+  // Pass 2: Build compact per-step events and chat header metadata.
+  const events = [];
+  let firstStepIndex = 0;
+  let firstType = '';
+  let firstUserPrompt = '';
+  let firstUserPromptFull = '';
+  let firstTimestamp = '';
+  let lastTimestamp = '';
+  let firstMs = 0;
+  let lastMs = 0;
+  let firstModelCtx = null;
+  let prevModelActive = '';
+  let prevModelAll = '';
+
+  for (let idx = 0; idx < rawEntries.length; idx++) {
+    const { step, stepIndex, undone } = rawEntries[idx];
+    const type = String(step.type || '');
+    const status = String(step.status || '');
+    const createdAt = typeof step.created_at === 'string' ? step.created_at : '';
+    const parsedMs = createdAt ? Date.parse(createdAt) : NaN;
+    const ms = Number.isFinite(parsedMs) ? parsedMs : 0;
+
+    if (idx === 0) {
+      firstStepIndex = stepIndex;
+      firstType = type;
+    }
+    if (createdAt) {
+      if (!firstTimestamp) firstTimestamp = createdAt;
+      lastTimestamp = createdAt;
+    }
+    if (ms > 0) {
+      if (!firstMs || ms < firstMs) firstMs = ms;
+      if (ms > lastMs) lastMs = ms;
+    }
+
+    if (type === 'USER_INPUT' && !firstUserPrompt && typeof step.content === 'string') {
+      const cleaned = cleanUserRequestText(step.content);
+      if (cleaned) {
+        firstUserPrompt = oneLine(cleaned, 110);
+        firstUserPromptFull = cleaned.length > 600 ? `${cleaned.slice(0, 600).trimEnd()}…` : cleaned;
+      }
+    }
+
+    const exitCode = typeof step.exit_code === 'number' && Number.isFinite(step.exit_code)
+      ? step.exit_code
+      : null;
+    const hasError = Boolean(typeof step.error === 'string' && step.error)
+      || status === 'ERROR'
+      || type === 'ERROR_MESSAGE'
+      || (exitCode !== null && exitCode !== 0);
+
+    let model = typeof step.model === 'string' ? step.model : '';
+    let inferred = false;
+    let cache = 0;
+    let newIn = 0;
+    let out = 0;
+    let ctx = null;
+    let tools = 0;
+    let kind = 'other';
+
+    if (type === 'PLANNER_RESPONSE') {
+      kind = 'model';
+      const hasTokenData = hasNum(step.input_tokens) || hasNum(step.cache_read_tokens) || hasNum(step.output_tokens);
+      if (hasTokenData) {
+        newIn = numOrZero(step.input_tokens);
+        cache = numOrZero(step.cache_read_tokens);
+        out = numOrZero(step.output_tokens);
+        ctx = newIn + cache + out;
+        if (firstModelCtx === null) firstModelCtx = newIn + cache;
+      }
+      if (model) {
+        prevModelAll = model;
+        if (!undone) prevModelActive = model;
+      }
+      if (Array.isArray(step.tool_calls)) {
+        tools = step.tool_calls.length;
+      }
+    } else if (type === 'CHECKPOINT') {
+      kind = 'cp';
+      const hasTokenData = hasNum(step.input_tokens) || hasNum(step.cache_read_tokens) || hasNum(step.output_tokens);
+      if (!model) {
+        const refModel = undone ? prevModelAll : prevModelActive;
+        if (refModel) {
+          model = refModel;
+          inferred = true;
+        }
+      } else {
+        prevModelAll = model;
+        if (!undone) prevModelActive = model;
+      }
+      if (hasTokenData) {
+        newIn = numOrZero(step.input_tokens);
+        cache = numOrZero(step.cache_read_tokens);
+        out = numOrZero(step.output_tokens);
+        ctx = newIn + cache + out;
+      }
+    } else if (type === 'USER_INPUT') {
+      kind = 'user';
+    } else if (type === 'GENERIC') {
+      kind = 'tool';
+    }
+
+    events.push({
+      si: stepIndex,
+      ms,
+      kind,
+      model,
+      inferred,
+      cache,
+      newIn,
+      out,
+      ctx,
+      tools,
+      err: hasError,
+      undone,
+    });
+  }
+
+  return {
+    firstStepIndex,
+    firstType,
+    isSideQuestion: firstStepIndex > 0 && firstType === 'USER_INPUT',
+    firstUserPrompt,
+    firstUserPromptFull,
+    firstTimestamp,
+    lastTimestamp,
+    firstMs,
+    lastMs,
+    firstModelCtx,
+    events,
+  };
+}

@@ -26,7 +26,14 @@
         </div>
       </div>
       <div id="header-meta" class="header-meta"></div>
-      <nav id="tab-bar" class="tab-bar hidden" role="tablist" aria-label="Inspector sections">
+      <div id="inspect-banner" class="inspect-banner hidden" role="status">
+        <div class="inspect-banner-text">
+          <span class="pill pill-model">Viewing</span>
+          <span id="inspect-banner-label" class="inspect-banner-label"></span>
+        </div>
+        <button id="btn-back-active" class="mini-btn" type="button" title="Return to the currently open chat">← Active chat</button>
+      </div>
+      <nav id="tab-bar" class="tab-bar" role="tablist" aria-label="Inspector sections">
         <button id="tab-overview" class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
           <span>Overview</span>
           <span id="badge-compactions" class="tab-badge hidden">0</span>
@@ -42,6 +49,10 @@
         <button id="tab-subagents" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-subagents" data-tab="subagents">
           <span>Subagents</span>
           <span id="badge-subagents" class="tab-badge">0</span>
+        </button>
+        <button id="tab-all-chats" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-all-chats" data-tab="all-chats">
+          <span>All Chats</span>
+          <span id="badge-all-chats" class="tab-badge hidden">0</span>
         </button>
       </nav>
     </header>
@@ -196,6 +207,128 @@
           </div>
         </section>
       </div>
+
+      <!-- Tab Panel: All Chats (independent of active chat) -->
+      <section id="panel-all-chats" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-all-chats" data-panel="all-chats">
+        <!-- Time Range Filter Bar -->
+        <div class="card all-range-card">
+          <div class="all-range-top">
+            <div id="all-range-presets" class="filter-chips" role="group" aria-label="Time window">
+              <button class="chip-btn" type="button" data-all-range="5h">5h</button>
+              <button class="chip-btn" type="button" data-all-range="24h">24h</button>
+              <button class="chip-btn" type="button" data-all-range="7d">7d</button>
+              <button class="chip-btn" type="button" data-all-range="30d">30d</button>
+              <button class="chip-btn active" type="button" data-all-range="all">All time</button>
+              <button class="chip-btn" type="button" data-all-range="custom">Custom</button>
+            </div>
+          </div>
+          <div id="all-custom-range" class="all-custom-range hidden">
+            <label class="all-date-field">
+              <span>From</span>
+              <input id="all-from-input" class="search-input all-date-input" type="datetime-local" />
+            </label>
+            <label class="all-date-field">
+              <span>To</span>
+              <input id="all-to-input" class="search-input all-date-input" type="datetime-local" />
+            </label>
+            <button id="btn-all-apply-custom" class="mini-btn active" type="button">Apply</button>
+          </div>
+          <div id="all-range-meta" class="all-range-meta"></div>
+        </div>
+
+        <!-- Per-Model Filter Bar for All Chats -->
+        <div id="all-model-filter-bar" class="model-filter-bar hidden" role="group" aria-label="Filter all chats by model"></div>
+
+        <!-- Loading / Empty Banner -->
+        <div id="all-status-note" class="card muted-note hidden"></div>
+
+        <div id="all-chats-body" class="panel-stack">
+          <!-- KPI Summary Grid -->
+          <div class="kpi-grid" aria-label="All chats telemetry">
+            <div class="kpi-card">
+              <div class="kpi-label">Cumulative Tokens</div>
+              <div class="kpi-value-row">
+                <div id="all-kpi-total" class="kpi-value">—</div>
+                <span id="all-kpi-total-usd" class="kpi-usd-pill hidden"></span>
+              </div>
+              <div id="all-kpi-token-bar" class="stacked-bar" aria-hidden="true"></div>
+              <div id="all-kpi-total-sub" class="kpi-sub"></div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Cache Hit Rate</div>
+              <div id="all-kpi-cache" class="kpi-value">—</div>
+              <div id="all-kpi-cache-sub" class="kpi-sub"></div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Chats &amp; Threads</div>
+              <div id="all-kpi-chats" class="kpi-value">—</div>
+              <div id="all-kpi-chats-sub" class="kpi-sub"></div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Activity</div>
+              <div id="all-kpi-steps" class="kpi-value">—</div>
+              <div id="all-kpi-steps-sub" class="kpi-sub"></div>
+            </div>
+          </div>
+
+          <!-- Exact Token & Per-Model Breakdown Card -->
+          <div class="card breakdown-card">
+            <div class="card-header breakdown-header">
+              <div class="card-title">Exact Token Breakdown</div>
+              <div class="breakdown-controls">
+                <button id="btn-all-usd-rates" class="mini-btn" type="button" aria-expanded="false" title="Configure USD rates ($ per 1M tokens) per model">$ Rates</button>
+                <button id="btn-all-copy-tokens" class="mini-btn" type="button" title="Copy exact token counts">Copy</button>
+              </div>
+            </div>
+            <div id="all-rates-editor-panel" class="rates-panel hidden"></div>
+            <div id="all-token-breakdown-body"></div>
+          </div>
+
+          <!-- Usage Over Time Chart -->
+          <div class="card chart-card">
+            <div class="card-header chart-header">
+              <div class="card-title">Usage Over Time</div>
+              <div class="breakdown-controls">
+                <div id="all-chart-metric-toggle" class="seg-toggle" role="group" aria-label="Chart metric">
+                  <button class="seg-btn active" type="button" data-all-metric="tokens">Tokens</button>
+                  <button class="seg-btn" type="button" data-all-metric="usd">Est. USD</button>
+                </div>
+              </div>
+            </div>
+            <div class="all-chart-subbar">
+              <div id="all-chart-legend" class="legend"></div>
+              <span id="all-chart-granularity" class="pill pill-mono"></span>
+            </div>
+            <div id="all-chart-wrap" class="chart-wrap">
+              <div id="all-chart-empty" class="muted-note hidden">No usage in this time range.</div>
+              <svg id="all-usage-chart" class="context-chart" role="img" aria-label="Usage over time across chats"></svg>
+            </div>
+          </div>
+
+          <!-- Per-Chat Leaderboard / List -->
+          <div class="card panel-card">
+            <div class="card-header all-list-header">
+              <div class="card-title">
+                <span>Chats</span>
+                <span id="all-list-count" class="section-badge" style="margin-left:6px">0</span>
+              </div>
+              <div id="all-sort-group" class="seg-toggle" role="group" aria-label="Sort chats by">
+                <button class="seg-btn active" type="button" data-all-sort="recent">Recent</button>
+                <button class="seg-btn" type="button" data-all-sort="tokens">Tokens</button>
+                <button class="seg-btn" type="button" data-all-sort="usd">USD</button>
+                <button class="seg-btn" type="button" data-all-sort="steps">Steps</button>
+              </div>
+            </div>
+            <div class="steps-controls" style="margin-bottom:8px">
+              <input id="all-chat-search" class="search-input" type="search" placeholder="Search chats by prompt, ID, or model…" />
+            </div>
+            <div id="all-chats-list" class="steps-list"></div>
+            <div id="all-chats-footer" class="steps-footer hidden">
+              <button id="btn-all-load-more" class="secondary-btn" type="button">Show more chats</button>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 

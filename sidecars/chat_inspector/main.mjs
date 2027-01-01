@@ -13,7 +13,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
-import { parseTranscript, summarizeSideQuestion, summarizeSubagent } from './parser.mjs';
+import { extractTranscriptDigest, parseTranscript, summarizeSideQuestion, summarizeSubagent } from './parser.mjs';
 import { getRatesStatKey, readRatesFile, resolveRatesPath, writeRatesFile } from './rates.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -752,6 +752,636 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
 }
 
 // ---------------------------------------------------------------------------
+// Global All-Chats Aggregator (strictly read-only across brain/)
+// ---------------------------------------------------------------------------
+
+const digestCache = new Map(); // path -> { key, digest }
+const MAX_DIGEST_CACHE_ENTRIES = 2048;
+
+const subagentLinksCache = new Map(); // dirPath -> { key, childIds: string[] }
+const MAX_SUBAGENT_LINKS_ENTRIES = 2048;
+
+function readTranscriptDigest(appData, filePath) {
+  if (!withinBrain(appData, filePath, true)) {
+    digestCache.delete(filePath);
+    return { key: 'missing', digest: null };
+  }
+  const key = statKey(filePath);
+  if (!key) {
+    digestCache.delete(filePath);
+    return { key: 'missing', digest: null };
+  }
+  const hit = digestCache.get(filePath);
+  if (hit && hit.key === key) {
+    digestCache.delete(filePath);
+    digestCache.set(filePath, hit);
+    return hit;
+  }
+  let raw;
+  try {
+    raw = readFileSync(filePath, 'utf-8');
+  } catch {
+    return { key: 'error', digest: null };
+  }
+  const digest = extractTranscriptDigest(raw);
+  const entry = { key, digest };
+  digestCache.delete(filePath);
+  digestCache.set(filePath, entry);
+  if (digestCache.size > MAX_DIGEST_CACHE_ENTRIES) {
+    digestCache.delete(digestCache.keys().next().value);
+  }
+  return entry;
+}
+
+function readSubagentChildIdsCached(appData, convId) {
+  const dir = brainPath(appData, convId, '.system_generated', 'subagents');
+  if (!dir || !withinBrain(appData, dir, false)) return { key: '', childIds: [] };
+  let dirMtime = 0;
+  try {
+    dirMtime = statSync(dir).mtimeMs;
+  } catch {
+    return { key: '', childIds: [] };
+  }
+  const files = safeReaddir(dir).filter((f) => f.endsWith('.json')).sort();
+  if (files.length === 0) return { key: '', childIds: [] };
+
+  const keyParts = [String(dirMtime)];
+  const validFiles = [];
+  for (const name of files) {
+    if (name.includes('/') || name.includes('\\') || name.includes('..')) continue;
+    const full = join(dir, name);
+    if (!withinBrain(appData, full, true)) continue;
+    const k = statKey(full);
+    if (!k) continue;
+    keyParts.push(`${name}:${k}`);
+    validFiles.push(full);
+  }
+  const combinedKey = keyParts.join('|');
+  const hit = subagentLinksCache.get(dir);
+  if (hit && hit.key === combinedKey) {
+    subagentLinksCache.delete(dir);
+    subagentLinksCache.set(dir, hit);
+    return hit;
+  }
+
+  const childIds = [];
+  for (const full of validFiles) {
+    try {
+      const obj = JSON.parse(readFileSync(full, 'utf-8'));
+      if (obj && typeof obj === 'object' && isValidConversationId(obj.conversationId)) {
+        childIds.push(obj.conversationId);
+      }
+    } catch {
+      // Ignore malformed descriptor.
+    }
+  }
+
+  const entry = { key: combinedKey, childIds };
+  subagentLinksCache.delete(dir);
+  subagentLinksCache.set(dir, entry);
+  if (subagentLinksCache.size > MAX_SUBAGENT_LINKS_ENTRIES) {
+    subagentLinksCache.delete(subagentLinksCache.keys().next().value);
+  }
+  return entry;
+}
+
+function scoreSideQuestionParentMatch(parentDigest, sqDigest) {
+  if (!parentDigest || !sqDigest || parentDigest.isSideQuestion) return null;
+  const events = parentDigest.events;
+  if (!events || events.length === 0) return null;
+  if (!sqDigest.firstMs || sqDigest.firstStepIndex <= 0) return null;
+  if (!parentDigest.firstMs || parentDigest.firstMs > sqDigest.firstMs + 2000) return null;
+
+  let parentLastStep = 0;
+  let prevIdx = -1;
+  let prevMs = -Infinity;
+  let nextAtOrAfterMs = Infinity;
+  let ctxBefore = null;
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    const si = ev.si;
+    if (si > parentLastStep) parentLastStep = si;
+    const ms = ev.ms;
+    if (!ms) continue;
+
+    if (si <= sqDigest.firstStepIndex - 1 && ms <= sqDigest.firstMs + 2000) {
+      if (si > prevIdx || (si === prevIdx && ms > prevMs)) {
+        prevIdx = si;
+        prevMs = ms;
+      }
+    }
+    if (si >= sqDigest.firstStepIndex && ms < nextAtOrAfterMs) {
+      nextAtOrAfterMs = ms;
+    }
+    if ((ev.kind === 'model' || ev.kind === 'cp') && ev.ctx != null && si <= sqDigest.firstStepIndex && ms <= sqDigest.firstMs + 2000) {
+      ctxBefore = ev.ctx;
+    }
+  }
+
+  if (parentLastStep < sqDigest.firstStepIndex - 2) return null;
+  if (prevIdx < sqDigest.firstStepIndex - 2) return null;
+
+  const hasLaterStep = Number.isFinite(nextAtOrAfterMs);
+  if (hasLaterStep) {
+    if (nextAtOrAfterMs < sqDigest.firstMs - 10_000) return null;
+  } else {
+    if (parentLastStep > sqDigest.firstStepIndex + 1) return null;
+    if (sqDigest.firstMs - prevMs > 86_400_000) return null;
+  }
+
+  let ctxPenalty = 0;
+  if (sqDigest.firstModelCtx != null && sqDigest.firstModelCtx > 0 && ctxBefore != null && ctxBefore > 0) {
+    const ratio = sqDigest.firstModelCtx / ctxBefore;
+    if (ratio < 0.72 || ratio > 1.65) return null;
+    ctxPenalty = Math.abs(1 - ratio) * 1000;
+  }
+
+  // Lower score = tighter match (prefer exact step match + closest prior timestamp + closest context).
+  const stepGap = Math.abs((sqDigest.firstStepIndex - 1) - prevIdx) * 10_000;
+  const timeGap = Math.max(0, sqDigest.firstMs - prevMs) / 1000;
+  return stepGap + ctxPenalty + timeGap;
+}
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+const WEEK_MS = 7 * DAY_MS;
+const MONDAY_EPOCH_OFFSET_MS = 4 * DAY_MS; // 1970-01-05 00:00:00 UTC was Monday
+
+function chooseBucketSpec(spanMs) {
+  if (spanMs <= 6 * HOUR_MS) return { granularity: '15m', stepMs: 15 * MINUTE_MS };
+  if (spanMs <= 48 * HOUR_MS) return { granularity: '1h', stepMs: HOUR_MS };
+  if (spanMs <= 60 * DAY_MS) return { granularity: 'day', stepMs: DAY_MS };
+  return { granularity: 'week', stepMs: WEEK_MS };
+}
+
+function floorBucketStart(utcMs, granularity, tzOffsetMs) {
+  const localMs = utcMs - tzOffsetMs;
+  let flooredLocal;
+  if (granularity === '15m') {
+    flooredLocal = Math.floor(localMs / (15 * MINUTE_MS)) * (15 * MINUTE_MS);
+  } else if (granularity === '1h') {
+    flooredLocal = Math.floor(localMs / HOUR_MS) * HOUR_MS;
+  } else if (granularity === 'day') {
+    flooredLocal = Math.floor(localMs / DAY_MS) * DAY_MS;
+  } else {
+    flooredLocal = Math.floor((localMs - MONDAY_EPOCH_OFFSET_MS) / WEEK_MS) * WEEK_MS + MONDAY_EPOCH_OFFSET_MS;
+  }
+  return flooredLocal + tzOffsetMs;
+}
+
+function addModelUsage(map, model, newIn, cache, out, isCp) {
+  if (!model) return;
+  let entry = map.get(model);
+  if (!entry) {
+    entry = { model, steps: 0, compactions: 0, newInput: 0, cacheRead: 0, output: 0 };
+    map.set(model, entry);
+  }
+  if (isCp) entry.compactions++;
+  else entry.steps++;
+  entry.newInput += newIn;
+  entry.cacheRead += cache;
+  entry.output += out;
+}
+
+function sortModelsByTokens(map) {
+  return [...map.values()].sort((a, b) => {
+    const ta = a.newInput + a.cacheRead + a.output;
+    const tb = b.newInput + b.cacheRead + b.output;
+    return tb - ta || b.steps - a.steps || a.model.localeCompare(b.model);
+  });
+}
+
+export function buildAllChatsSnapshot(opts = {}) {
+  let fromMs = Number.isFinite(opts.fromMs) ? opts.fromMs : null;
+  let toMs = Number.isFinite(opts.toMs) ? opts.toMs : null;
+  if (fromMs !== null && toMs !== null && fromMs > toMs) {
+    const tmp = fromMs;
+    fromMs = toMs;
+    toMs = tmp;
+  }
+  const tzOffsetMin = Number.isFinite(opts.tzOffsetMin) && Math.abs(opts.tzOffsetMin) <= 840
+    ? Math.trunc(opts.tzOffsetMin)
+    : 0;
+  const tzOffsetMs = tzOffsetMin * MINUTE_MS;
+  const clientEtag = typeof opts.clientEtag === 'string' ? opts.clientEtag : '';
+  const hasTimeFilter = fromMs !== null || toMs !== null;
+
+  const dirs = resolveAppDataDirs();
+  const transcripts = []; // { id, appData, path, statKey, digest }
+  const seenIds = new Set();
+  const directSubParent = new Map(); // childId -> parentId
+  const etagInputs = [
+    `from:${fromMs ?? 'all'}`,
+    `to:${toMs ?? 'all'}`,
+    `tz:${tzOffsetMin}`,
+  ];
+
+  for (const appData of dirs) {
+    const brainDir = join(appData, 'brain');
+    const entries = safeReaddir(brainDir).sort();
+    for (const id of entries) {
+      if (!isValidConversationId(id) || seenIds.has(id)) continue;
+      const tPath = brainPath(appData, id, '.system_generated', 'logs', 'transcript.jsonl');
+      if (!tPath || !withinBrain(appData, tPath, true)) continue;
+      const sk = statKey(tPath);
+      if (!sk) continue;
+
+      seenIds.add(id);
+      etagInputs.push(`t:${id}:${sk}`);
+
+      const subLinks = readSubagentChildIdsCached(appData, id);
+      if (subLinks.key) {
+        etagInputs.push(`s:${id}:${subLinks.key}`);
+        for (const childId of subLinks.childIds) {
+          if (childId !== id && !directSubParent.has(childId)) {
+            directSubParent.set(childId, id);
+          }
+        }
+      }
+
+      transcripts.push({ id, appData, path: tPath, statKey: sk, digest: null });
+    }
+  }
+
+  const ratesKey = getRatesStatKey();
+  const etag = createHash('sha1').update(etagInputs.join('|')).digest('hex').slice(0, 16);
+  if (clientEtag && clientEtag === etag) {
+    return { ok: true, etag, ratesKey, unchanged: true };
+  }
+
+  const byId = new Map();
+  for (const item of transcripts) {
+    const { digest } = readTranscriptDigest(item.appData, item.path);
+    if (!digest) continue;
+    item.digest = digest;
+    byId.set(item.id, item);
+  }
+
+  // Resolve each subagent to its topmost existing parent chat (with cycle guard).
+  const rootOf = new Map(); // id -> rootChatId
+  const roleOf = new Map(); // id -> 'root' | 'subagent' | 'btw'
+
+  const resolveSubRoot = (id) => {
+    const visited = new Set([id]);
+    let cur = id;
+    while (directSubParent.has(cur)) {
+      const parent = directSubParent.get(cur);
+      if (!parent || visited.has(parent) || !byId.has(parent)) break;
+      visited.add(parent);
+      cur = parent;
+    }
+    return cur;
+  };
+
+  for (const item of byId.values()) {
+    if (directSubParent.has(item.id)) {
+      const rootId = resolveSubRoot(item.id);
+      if (rootId !== item.id) {
+        rootOf.set(item.id, rootId);
+        roleOf.set(item.id, 'subagent');
+        continue;
+      }
+    }
+    if (!item.digest.isSideQuestion) {
+      rootOf.set(item.id, item.id);
+      roleOf.set(item.id, 'root');
+    }
+  }
+
+  // Match /btw side-question trajectories to their best root chat.
+  const rootItems = [...byId.values()].filter((it) => roleOf.get(it.id) === 'root');
+  for (const item of byId.values()) {
+    if (roleOf.has(item.id)) continue;
+    let bestRootId = null;
+    let bestScore = Infinity;
+    for (const candidate of rootItems) {
+      const score = scoreSideQuestionParentMatch(candidate.digest, item.digest);
+      if (score !== null && score < bestScore) {
+        bestScore = score;
+        bestRootId = candidate.id;
+      }
+    }
+    if (bestRootId) {
+      rootOf.set(item.id, bestRootId);
+      roleOf.set(item.id, 'btw');
+    } else {
+      // Orphan /btw whose parent is no longer in brain/: keep as standalone so zero tokens are lost.
+      rootOf.set(item.id, item.id);
+      roleOf.set(item.id, 'root');
+    }
+  }
+
+  // Group transcripts under their root chat (every brain/<id> counted exactly once).
+  const groups = new Map(); // rootId -> { rootItem, subIds: Set, btwIds: Set, members: item[] }
+  for (const item of byId.values()) {
+    const rid = rootOf.get(item.id) || item.id;
+    let g = groups.get(rid);
+    if (!g) {
+      const rootItem = byId.get(rid) || item;
+      g = { rootId: rid, rootItem, subIds: new Set(), btwIds: new Set(), members: [] };
+      groups.set(rid, g);
+    }
+    g.members.push(item);
+    const role = roleOf.get(item.id);
+    if (role === 'subagent') g.subIds.add(item.id);
+    else if (role === 'btw') g.btwIds.add(item.id);
+  }
+
+  // Pass A: Filter events per chat group by [fromMs, toMs] and compute per-chat & global aggregates.
+  const globalModels = new Map();
+  let totalNewInput = 0;
+  let totalCacheRead = 0;
+  let totalOutput = 0;
+  let totalSteps = 0;
+  let modelSteps = 0;
+  let userTurns = 0;
+  let toolCallCount = 0;
+  let compactionCount = 0;
+  let errorCount = 0;
+  let undoneSteps = 0;
+  let undoneTokens = 0;
+  let activeSubagentCount = 0;
+  let activeBtwCount = 0;
+  let earliestMs = Infinity;
+  let latestMs = -Infinity;
+
+  const filteredEvents = []; // { ms, rootId, model, newIn, cache, out, kind } for bucketing
+  const chatRows = [];
+
+  for (const g of groups.values()) {
+    const cModels = new Map();
+    let cNew = 0;
+    let cCache = 0;
+    let cOut = 0;
+    let cSteps = 0;
+    let cModelSteps = 0;
+    let cUserTurns = 0;
+    let cTools = 0;
+    let cCompactions = 0;
+    let cErrors = 0;
+    let cUndoneSteps = 0;
+    let cUndoneTokens = 0;
+    let cWinFirstMs = Infinity;
+    let cWinLastMs = -Infinity;
+    let cLatestModel = '';
+    let cLatestModelMs = -Infinity;
+    const cActiveSubs = new Set();
+    const cActiveBtws = new Set();
+
+    for (const member of g.members) {
+      const memberRole = roleOf.get(member.id);
+      const events = member.digest.events;
+      let memberMatched = false;
+
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        if (hasTimeFilter) {
+          if (!ev.ms) continue;
+          if (fromMs !== null && ev.ms < fromMs) continue;
+          if (toMs !== null && ev.ms > toMs) continue;
+        }
+        memberMatched = true;
+        cSteps++;
+        if (ev.ms > 0) {
+          if (ev.ms < cWinFirstMs) cWinFirstMs = ev.ms;
+          if (ev.ms > cWinLastMs) cWinLastMs = ev.ms;
+          if (ev.ms < earliestMs) earliestMs = ev.ms;
+          if (ev.ms > latestMs) latestMs = ev.ms;
+        }
+        if (ev.kind === 'user') cUserTurns++;
+        if (ev.err) cErrors++;
+        if (ev.undone) cUndoneSteps++;
+
+        if (ev.kind === 'model' || ev.kind === 'cp') {
+          const isCp = ev.kind === 'cp';
+          if (isCp) cCompactions++;
+          else cModelSteps++;
+          cTools += ev.tools;
+          cNew += ev.newIn;
+          cCache += ev.cache;
+          cOut += ev.out;
+          const evTok = ev.newIn + ev.cache + ev.out;
+          if (ev.undone) cUndoneTokens += evTok;
+
+          const mName = ev.model || (evTok > 0 ? 'unknown' : '');
+          if (mName) {
+            addModelUsage(cModels, mName, ev.newIn, ev.cache, ev.out, isCp);
+            addModelUsage(globalModels, mName, ev.newIn, ev.cache, ev.out, isCp);
+            if (!isCp && ev.ms >= cLatestModelMs) {
+              cLatestModelMs = ev.ms;
+              cLatestModel = mName;
+            }
+          }
+          if (evTok > 0 || isCp) {
+            filteredEvents.push({
+              ms: ev.ms,
+              rootId: g.rootId,
+              model: mName,
+              newIn: ev.newIn,
+              cache: ev.cache,
+              out: ev.out,
+              isCp,
+            });
+          }
+        }
+      }
+
+      if (memberMatched) {
+        if (memberRole === 'subagent') cActiveSubs.add(member.id);
+        else if (memberRole === 'btw') cActiveBtws.add(member.id);
+      }
+    }
+
+    if (cSteps === 0) continue;
+
+    totalNewInput += cNew;
+    totalCacheRead += cCache;
+    totalOutput += cOut;
+    totalSteps += cSteps;
+    modelSteps += cModelSteps;
+    userTurns += cUserTurns;
+    toolCallCount += cTools;
+    compactionCount += cCompactions;
+    errorCount += cErrors;
+    undoneSteps += cUndoneSteps;
+    undoneTokens += cUndoneTokens;
+    activeSubagentCount += cActiveSubs.size;
+    activeBtwCount += cActiveBtws.size;
+
+    const cIn = cNew + cCache;
+    const rootDigest = g.rootItem.digest;
+    const fallbackTitle = rootDigest.isSideQuestion
+      ? `Orphan /btw (${g.rootId.slice(0, 8)})`
+      : `Chat ${g.rootId.slice(0, 8)}`;
+
+    chatRows.push({
+      conversationId: g.rootId,
+      title: rootDigest.firstUserPrompt || fallbackTitle,
+      promptFull: rootDigest.firstUserPromptFull || rootDigest.firstUserPrompt || '',
+      isOrphanBtw: Boolean(rootDigest.isSideQuestion),
+      firstTimestamp: rootDigest.firstTimestamp || '',
+      lastTimestamp: rootDigest.lastTimestamp || '',
+      windowFirstMs: Number.isFinite(cWinFirstMs) ? cWinFirstMs : (rootDigest.firstMs || 0),
+      windowLastMs: Number.isFinite(cWinLastMs) ? cWinLastMs : (rootDigest.lastMs || 0),
+      windowFirstTimestamp: Number.isFinite(cWinFirstMs) ? new Date(cWinFirstMs).toISOString() : (rootDigest.firstTimestamp || ''),
+      windowLastTimestamp: Number.isFinite(cWinLastMs) ? new Date(cWinLastMs).toISOString() : (rootDigest.lastTimestamp || ''),
+      totalNewInput: cNew,
+      totalCacheRead: cCache,
+      totalOutput: cOut,
+      totalTokensProcessed: cNew + cCache + cOut,
+      overallCacheHitRate: cIn > 0 ? cCache / cIn : null,
+      totalSteps: cSteps,
+      modelSteps: cModelSteps,
+      userTurns: cUserTurns,
+      toolCallCount: cTools,
+      compactionCount: cCompactions,
+      errorCount: cErrors,
+      undoneSteps: cUndoneSteps,
+      undoneTokens: cUndoneTokens,
+      subagentCount: cActiveSubs.size,
+      sideQuestionCount: cActiveBtws.size,
+      latestModel: cLatestModel || sortModelsByTokens(cModels)[0]?.model || '',
+      modelsUsed: sortModelsByTokens(cModels),
+    });
+  }
+
+  chatRows.sort((a, b) => (b.windowLastMs - a.windowLastMs) || b.totalTokensProcessed - a.totalTokensProcessed);
+
+  // Pass B: Build timezone-aligned time-series buckets.
+  let effFromMs = fromMs !== null ? fromMs : (Number.isFinite(earliestMs) ? earliestMs : null);
+  let effToMs = toMs !== null
+    ? toMs
+    : (fromMs !== null
+      ? Math.max(Number.isFinite(latestMs) ? latestMs : 0, Date.now())
+      : (Number.isFinite(latestMs) ? latestMs : null));
+  if (effFromMs !== null && effToMs !== null && effToMs < effFromMs) {
+    effToMs = effFromMs;
+  }
+
+  let granularity = 'day';
+  const buckets = [];
+  if (effFromMs !== null && effToMs !== null) {
+    const spanMs = Math.max(0, effToMs - effFromMs);
+    const spec = chooseBucketSpec(spanMs);
+    granularity = spec.granularity;
+
+    const firstStart = floorBucketStart(effFromMs, granularity, tzOffsetMs);
+    const lastStart = floorBucketStart(effToMs, granularity, tzOffsetMs);
+    const bucketMap = new Map();
+
+    // Fill intermediate empty buckets when total count is reasonable (<= 120 buckets).
+    const estimatedCount = Math.floor((lastStart - firstStart) / spec.stepMs) + 1;
+    if (estimatedCount > 0 && estimatedCount <= 120) {
+      for (let t = firstStart; t <= lastStart; t += spec.stepMs) {
+        bucketMap.set(t, {
+          startMs: t,
+          endMs: t + spec.stepMs,
+          cacheRead: 0,
+          newInput: 0,
+          output: 0,
+          totalTokens: 0,
+          modelSteps: 0,
+          compactions: 0,
+          chatsSet: new Set(),
+          modelsMap: new Map(),
+        });
+      }
+    }
+
+    for (let i = 0; i < filteredEvents.length; i++) {
+      const ev = filteredEvents[i];
+      if (!ev.ms) continue;
+      const bStart = floorBucketStart(ev.ms, granularity, tzOffsetMs);
+      let b = bucketMap.get(bStart);
+      if (!b) {
+        b = {
+          startMs: bStart,
+          endMs: bStart + spec.stepMs,
+          cacheRead: 0,
+          newInput: 0,
+          output: 0,
+          totalTokens: 0,
+          modelSteps: 0,
+          compactions: 0,
+          chatsSet: new Set(),
+          modelsMap: new Map(),
+        };
+        bucketMap.set(bStart, b);
+      }
+      b.cacheRead += ev.cache;
+      b.newInput += ev.newIn;
+      b.output += ev.out;
+      b.totalTokens += ev.cache + ev.newIn + ev.out;
+      if (ev.isCp) b.compactions++;
+      else b.modelSteps++;
+      b.chatsSet.add(ev.rootId);
+      if (ev.model) {
+        addModelUsage(b.modelsMap, ev.model, ev.newIn, ev.cache, ev.out, ev.isCp);
+      }
+    }
+
+    const sortedStarts = [...bucketMap.keys()].sort((a, b) => a - b);
+    for (const st of sortedStarts) {
+      const b = bucketMap.get(st);
+      buckets.push({
+        startMs: b.startMs,
+        endMs: b.endMs,
+        cacheRead: b.cacheRead,
+        newInput: b.newInput,
+        output: b.output,
+        totalTokens: b.totalTokens,
+        modelSteps: b.modelSteps,
+        compactions: b.compactions,
+        chatCount: b.chatsSet.size,
+        byModel: sortModelsByTokens(b.modelsMap),
+      });
+    }
+  }
+
+  const totalInAll = totalNewInput + totalCacheRead;
+  return {
+    ok: true,
+    etag,
+    ratesKey,
+    unchanged: false,
+    updatedAt: new Date().toISOString(),
+    range: {
+      fromMs,
+      toMs,
+      effectiveFromMs: effFromMs,
+      effectiveToMs: effToMs,
+      granularity,
+    },
+    summary: {
+      totalChats: groups.size,
+      activeChats: chatRows.length,
+      subagentCount: activeSubagentCount,
+      sideQuestionCount: activeBtwCount,
+      totalNewInput,
+      totalCacheRead,
+      totalOutput,
+      totalTokensProcessed: totalNewInput + totalCacheRead + totalOutput,
+      overallCacheHitRate: totalInAll > 0 ? totalCacheRead / totalInAll : null,
+      totalSteps,
+      modelSteps,
+      userTurns,
+      toolCallCount,
+      compactionCount,
+      errorCount,
+      undoneSteps,
+      undoneTokens,
+      firstTimestamp: Number.isFinite(earliestMs) ? new Date(earliestMs).toISOString() : '',
+      lastTimestamp: Number.isFinite(latestMs) ? new Date(latestMs).toISOString() : '',
+      modelsUsed: sortModelsByTokens(globalModels),
+    },
+    buckets,
+    chats: chatRows,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Start SidecarApp server when run as entrypoint
 // ---------------------------------------------------------------------------
 
@@ -793,6 +1423,22 @@ function startServer() {
       || '';
     const etag = typeof data?.etag === 'string' ? data.etag : '';
     return buildInspectSnapshot(convId, etag);
+  }, 'GET');
+
+  app.api('/api/all-chats', (data) => {
+    const parseMs = (v) => {
+      if (v === undefined || v === null || v === '') return null;
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+    const fromMs = parseMs(data?.from);
+    const toMs = parseMs(data?.to);
+    const rawTz = data?.tzOffset;
+    const tzOffsetMin = rawTz !== undefined && rawTz !== '' && Number.isFinite(Number(rawTz))
+      ? Number(rawTz)
+      : 0;
+    const clientEtag = typeof data?.etag === 'string' ? data.etag : '';
+    return buildAllChatsSnapshot({ fromMs, toMs, tzOffsetMin, clientEtag });
   }, 'GET');
 
   app.api('/api/step', (data) => {
