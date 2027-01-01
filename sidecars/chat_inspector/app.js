@@ -22,9 +22,10 @@
     stepLimit: STEP_PAGE_SIZE,
     expandedSteps: new Set(),
     rawOpenSteps: new Set(),
-    fullSteps: new Map(), // stepIndex -> { status: 'loading'|'loaded'|'error', data, error }
+    fullSteps: new Map(), // key (number uid or 'btw:<id>') -> { status: 'loading'|'loaded'|'error', data, error }
     openCompactions: new Set(),
     openThinking: new Set(),
+    openBtwThreads: new Set(),
     viewModes: new Map(), // key -> 'md' | 'plain'
     expandedHeights: new Set(), // key
     breakdownScope: 'main', // 'main' | 'combined'
@@ -34,6 +35,7 @@
     ratesOpen: false,
     usdRates: null, // persisted in sidecar data dir (rates.json) with localStorage fallback
     ratesStatKey: '',
+    ratesVersion: 0,
     ratesPath: '',
     ratesSyncStatus: 'loading', // 'loading' | 'saved' | 'saving' | 'synced' | 'empty' | 'error'
     ratesSaveTimer: null,
@@ -47,6 +49,7 @@
     chartPreset: 'all', // 'all' | 'last100' | 'last50' | 'sinceCompact' | 'custom'
     chartView: { start: 0, end: 1 },
     chartSeries: { cache: true, new: true, out: true, cp: true },
+    chartDirty: false,
     pollTimer: null,
     inFlight: false,
   };
@@ -756,9 +759,11 @@
       }
 
       updateRatesSyncBadgeDom();
+      state.ratesVersion++;
       if (state.data) {
         renderKpis(state.data);
         renderTokenBreakdown(state.data);
+        renderCompactions(state.data);
         renderSubagents(state.data);
         renderSteps(state.data);
         if (state.ratesOpen && !isEditingRateInput()) {
@@ -819,6 +824,7 @@
     state.fullSteps.clear();
     state.openCompactions.clear();
     state.openThinking.clear();
+    state.openBtwThreads.clear();
     state.viewModes.clear();
     state.expandedHeights.clear();
     state.breakdownScope = 'main';
@@ -827,7 +833,45 @@
     state.showUndone = false;
     state.chartPreset = 'all';
     state.chartView = { start: 0, end: 1 };
+    state.chartDirty = false;
     state.stepLimit = STEP_PAGE_SIZE;
+    for (const id of ['header-meta', 'model-filter-bar', 'token-breakdown-body', 'body-compactions', 'body-subagents', 'body-tools', 'step-filters', 'steps-list']) {
+      const el = $(id);
+      if (el) {
+        delete el.dataset.renderSig;
+        if (id === 'steps-list') el.innerHTML = '';
+      }
+    }
+  }
+
+  function saveInnerScrollPositions(container) {
+    const saved = [];
+    if (!container) return saved;
+    container.querySelectorAll('.md-body, .code-block').forEach((el, idx) => {
+      if (el.scrollTop > 0) {
+        saved.push({ idx, top: el.scrollTop });
+      }
+    });
+    return saved;
+  }
+
+  function restoreInnerScrollPositions(container, saved) {
+    if (!container || !saved || saved.length === 0) return;
+    const nodes = container.querySelectorAll('.md-body, .code-block');
+    for (const { idx, top } of saved) {
+      if (nodes[idx]) nodes[idx].scrollTop = top;
+    }
+  }
+
+  function patchHtmlIfChanged(el, html, onBind = null) {
+    if (!el) return false;
+    if (el.dataset.renderSig === html) return false;
+    const innerScrolls = saveInnerScrollPositions(el);
+    el.innerHTML = html;
+    el.dataset.renderSig = html;
+    if (typeof onBind === 'function') onBind(el);
+    restoreInnerScrollPositions(el, innerScrolls);
+    return true;
   }
 
   function stepUid(item) {
@@ -835,8 +879,59 @@
     return Number.isInteger(item.lineIndex) ? item.lineIndex : item.stepIndex;
   }
 
+  function itemCardKey(item) {
+    if (!item) return '';
+    if (item.type === 'SIDE_QUESTION' && item.btw) return `btw:${item.btw.conversationId}`;
+    return String(stepUid(item));
+  }
+
   function findStepByUid(steps, uid) {
-    return (steps || []).find((x) => stepUid(x) === uid) || (steps || []).find((x) => x.stepIndex === uid) || null;
+    return (steps || []).find((x) => x.type !== 'SIDE_QUESTION' && stepUid(x) === uid)
+      || (steps || []).find((x) => x.type !== 'SIDE_QUESTION' && x.stepIndex === uid)
+      || null;
+  }
+
+  async function ensureFullBtwAnswer(btw, force = false) {
+    const convId = state.convId;
+    if (!convId || !btw?.conversationId || btw.answerStepIndex == null) return;
+    const key = `btw:${btw.conversationId}`;
+    const existing = state.fullSteps.get(key);
+    if (!force && existing && (existing.status === 'loading' || existing.status === 'loaded')) {
+      return;
+    }
+
+    state.fullSteps.set(key, { status: 'loading', data: null, error: '' });
+    if (state.data) renderSteps(state.data);
+
+    try {
+      const qs = new URLSearchParams({
+        conversationId: btw.conversationId,
+        step: String(btw.answerStepIndex),
+      });
+      if (Number.isInteger(btw.answerLineIndex)) {
+        qs.set('line', String(btw.answerLineIndex));
+      }
+      const res = await getJson(`/api/step?${qs.toString()}`, false);
+      if (state.convId !== convId) return;
+      if (!res || !res.exists) {
+        state.fullSteps.set(key, {
+          status: 'error',
+          data: null,
+          error: res?.reason || 'Not found in full transcript',
+        });
+      } else {
+        state.fullSteps.set(key, { status: 'loaded', data: res, error: '' });
+      }
+    } catch (err) {
+      if (state.convId !== convId) return;
+      state.fullSteps.set(key, {
+        status: 'error',
+        data: null,
+        error: err?.message || 'Failed to load full /btw answer',
+      });
+    }
+
+    if (state.data) renderSteps(state.data);
   }
 
   async function ensureFullStep(uid, stepIndex = null, force = false) {
@@ -995,6 +1090,7 @@
 
   function setActiveTab(tabId, scrollTop = false) {
     if (!TAB_IDS.includes(tabId)) return;
+    const changed = state.activeTab !== tabId;
     state.activeTab = tabId;
     document.querySelectorAll('#tab-bar [data-tab]').forEach((btn) => {
       const active = btn.dataset.tab === tabId;
@@ -1006,8 +1102,11 @@
     });
     if (scrollTop) window.scrollTo({ top: 0 });
     if (state.data) renderModelFilterBar(state.data);
-    if (tabId === 'overview' && state.data && scrollTop) {
-      requestAnimationFrame(() => renderChart(state.data));
+    if (tabId === 'overview' && state.data && (scrollTop || changed || state.chartDirty)) {
+      requestAnimationFrame(() => {
+        state.chartDirty = false;
+        if (state.data) renderChart(state.data);
+      });
     }
   }
 
@@ -1037,10 +1136,11 @@
     const d = state.data;
     if (!d || !d.summary) return;
 
+    const wasHidden = $('dashboard').classList.contains('hidden');
     $('empty-state').classList.add('hidden');
     $('dashboard').classList.remove('hidden');
     $('tab-bar').classList.remove('hidden');
-    setActiveTab(state.activeTab);
+    if (wasHidden) setActiveTab(state.activeTab);
 
     const s = d.summary;
     updateTabTitle(s);
@@ -1049,15 +1149,36 @@
     renderModelFilterBar(d);
     renderKpis(d);
     renderTokenBreakdown(d);
-    renderChart(d);
+    if (state.activeTab === 'overview') {
+      state.chartDirty = false;
+      renderChart(d);
+    } else {
+      state.chartDirty = true;
+    }
     renderCompactions(d);
     renderSubagents(d);
     renderTools(d);
     renderSteps(d);
   }
 
+  function getSideQuestions(d) {
+    return Array.isArray(d?.sideQuestions) ? d.sideQuestions : [];
+  }
+
+  function hasChildSessions(d) {
+    return (d?.subagents || []).length > 0 || getSideQuestions(d).length > 0;
+  }
+
+  function formatChildCounts(subCount, btwCount) {
+    const parts = [];
+    if (subCount > 0) parts.push(`${subCount} sub`);
+    if (btwCount > 0) parts.push(`${btwCount} /btw`);
+    return parts.join(', ');
+  }
+
   function renderHeader(d) {
     const s = activeSummary(d);
+    const btws = getSideQuestions(d);
     const badge = $('conv-badge');
     badge.textContent = shortId(d.conversationId);
     badge.title = d.conversationId;
@@ -1087,6 +1208,9 @@
     if (s.compactionCount > 0) {
       pills.push(`<span class="pill pill-cp">${s.compactionCount} compaction${s.compactionCount === 1 ? '' : 's'}</span>`);
     }
+    if (btws.length > 0) {
+      pills.push(`<span class="pill pill-btw" title="${btws.length} /btw side question${btws.length === 1 ? '' : 's'}">${btws.length} /btw</span>`);
+    }
     if ((d.rewinds || []).length > 0) {
       const rwCount = d.rewinds.length;
       pills.push(`<span class="pill pill-sys" title="${undoneSteps} undone step(s) across ${rwCount} rewind(s)">${rwCount} undo${rwCount === 1 ? '' : 's'} · ${undoneSteps} undone</span>`);
@@ -1094,7 +1218,7 @@
     if (s.lastTimestamp) {
       pills.push(`<span>Last step ${esc(fmtTime(s.lastTimestamp))}</span>`);
     }
-    $('header-meta').innerHTML = pills.join('');
+    patchHtmlIfChanged($('header-meta'), pills.join(''));
   }
 
   function isModelFiltered() {
@@ -1103,8 +1227,8 @@
 
   function getScopeModels(d) {
     const s = activeSummary(d);
-    const hasSubs = (d.subagents || []).length > 0 && activeCombinedTotals(d);
-    const useCombined = hasSubs && state.breakdownScope === 'combined';
+    const hasChildren = hasChildSessions(d) && activeCombinedTotals(d);
+    const useCombined = hasChildren && state.breakdownScope === 'combined';
     const raw = useCombined ? mergeModelsUsed(d) : (s?.modelsUsed || []);
     return [...raw].sort((a, b) => {
       const ta = (a.cacheRead || 0) + (a.newInput || 0) + (a.output || 0);
@@ -1122,22 +1246,65 @@
     return all.filter((p) => state.selectedModels.has(p.model));
   }
 
-  function getModelFilteredSteps(d) {
-    let all = d?.steps || [];
-    if (!state.showUndone) {
-      all = all.filter((st) => !st.undone);
+  function btwMatchesModelFilter(btw) {
+    if (!isModelFiltered()) return true;
+    const models = subagentModels(btw);
+    if (models.some((m) => state.selectedModels.has(m.model))) return true;
+    return Boolean(btw.model && state.selectedModels.has(btw.model));
+  }
+
+  function buildUnifiedStepItems(d) {
+    const rawSteps = (d?.steps || []).filter((st) => state.showUndone || !st.undone);
+    const btws = getSideQuestions(d);
+    if (btws.length === 0) return rawSteps;
+
+    // Interleave each /btw thread right at its forkStepIndex & timestamp.
+    const btwEntries = btws.map((btw) => ({
+      type: 'SIDE_QUESTION',
+      source: 'USER_EXPLICIT',
+      stepIndex: btw.forkStepIndex,
+      createdAt: btw.createdAt,
+      createdMs: Date.parse(btw.createdAt || '') || 0,
+      model: btw.model || '',
+      hasError: (btw.errorCount || 0) > 0,
+      undone: false,
+      btw,
+    }));
+
+    const merged = [];
+    let bi = 0;
+    for (const st of rawSteps) {
+      const stMs = Date.parse(st.createdAt || '') || 0;
+      while (
+        bi < btwEntries.length &&
+        (btwEntries[bi].stepIndex < st.stepIndex ||
+          (btwEntries[bi].stepIndex === st.stepIndex && btwEntries[bi].createdMs <= stMs))
+      ) {
+        merged.push(btwEntries[bi++]);
+      }
+      merged.push(st);
     }
+    while (bi < btwEntries.length) {
+      merged.push(btwEntries[bi++]);
+    }
+    return merged;
+  }
+
+  function getModelFilteredSteps(d) {
+    const all = buildUnifiedStepItems(d);
     if (!isModelFiltered()) return all;
     const out = [];
     let ownerModel = '';
     for (const st of all) {
-      if (st.type === 'PLANNER_RESPONSE') {
+      if (st.type === 'SIDE_QUESTION') {
+        if (btwMatchesModelFilter(st.btw)) out.push(st);
+      } else if (st.type === 'PLANNER_RESPONSE') {
         ownerModel = st.model || '';
         if (state.selectedModels.has(ownerModel)) out.push(st);
       } else if (st.type === 'GENERIC') {
         if (state.selectedModels.has(ownerModel)) out.push(st);
       } else if (st.type === 'CHECKPOINT') {
-        out.push(st);
+        if (st.model && state.selectedModels.has(st.model)) out.push(st);
       }
     }
     return out;
@@ -1188,7 +1355,7 @@
 
     if (!shouldShow) {
       bar.classList.add('hidden');
-      bar.innerHTML = '';
+      patchHtmlIfChanged(bar, '');
       return;
     }
 
@@ -1215,11 +1382,12 @@
       );
     }
 
-    bar.innerHTML = chips.join('');
-    const allBtn = bar.querySelector('[data-model-all]');
-    if (allBtn) allBtn.addEventListener('click', clearModelFilter);
-    bar.querySelectorAll('[data-model-toggle]').forEach((btn) => {
-      btn.addEventListener('click', () => toggleModelFilter(btn.dataset.modelToggle));
+    patchHtmlIfChanged(bar, chips.join(''), (el) => {
+      const allBtn = el.querySelector('[data-model-all]');
+      if (allBtn) allBtn.addEventListener('click', clearModelFilter);
+      el.querySelectorAll('[data-model-toggle]').forEach((btn) => {
+        btn.addEventListener('click', () => toggleModelFilter(btn.dataset.modelToggle));
+      });
     });
   }
 
@@ -1230,6 +1398,8 @@
     const usd = computeModelsUsdSummary(info.models, info.filtered ? state.selectedModels : null);
     const hasFullUsd = usd.hasAnyPriced && !usd.isPartial;
     const subCount = (d.subagents || []).length;
+    const btwCount = getSideQuestions(d).length;
+    const childSummary = formatChildCounts(subCount, btwCount);
     const pts = getFilteredChartPoints(d);
     const lastPoint = pts.length ? pts[pts.length - 1] : null;
 
@@ -1265,7 +1435,7 @@
       $('kpi-cache-sub').textContent = `Overall ${fmtPct(s.overallCacheHitRate)} · ${fmtTok(s.totalCacheRead)} cached`;
 
       // 3. Cumulative Tokens (respects Main | Combined scope; USD pill shown only when 100% priced)
-      const scopeLabel = info.useCombined ? `Combined (+${subCount} sub)` : 'Main';
+      const scopeLabel = info.useCombined ? `Combined (+${childSummary})` : 'Main';
       $('kpi-total').textContent = fmtTok(info.total);
       $('kpi-total').title =
         `${scopeLabel} — New: ${fmtExact(info.fresh)} | Cached: ${fmtExact(info.cached)} | Output: ${fmtExact(info.out)}` +
@@ -1279,14 +1449,16 @@
         `<span class="seg-new" style="width:${pNew.toFixed(1)}%"></span>` +
         `<span class="seg-out" style="width:${pOut.toFixed(1)}%"></span>`;
       const scopeNote = info.useCombined
-        ? ` · +${subCount} sub`
-        : subCount > 0 ? ' · main only' : '';
+        ? ` · +${childSummary}`
+        : (subCount > 0 || btwCount > 0) ? ' · main only' : '';
       $('kpi-total-sub').textContent = `${fmtTok(info.fresh)} new · ${fmtTok(info.out)} out${scopeNote}`;
 
       // 4. Steps & Health
       if (info.useCombined && comb) {
         $('kpi-steps').textContent = `${comb.totalSteps} steps`;
-        const healthParts = [`${comb.toolCallCount} tools`, `${subCount} sub`];
+        const healthParts = [`${comb.toolCallCount} tools`];
+        if (subCount > 0) healthParts.push(`${subCount} sub`);
+        if (btwCount > 0) healthParts.push(`${btwCount} /btw`);
         if (comb.compactionCount > 0) healthParts.push(`${comb.compactionCount} compact`);
         if (comb.errorCount > 0) healthParts.push(`${comb.errorCount} err`);
         $('kpi-steps-sub').textContent = healthParts.join(' · ');
@@ -1294,6 +1466,7 @@
         $('kpi-steps').textContent = `${s.totalSteps} steps`;
         const healthParts = [`${s.userTurns} turns`, `${s.toolCallCount} tools`];
         if (subCount > 0) healthParts.push(`${subCount} sub`);
+        if (btwCount > 0) healthParts.push(`${btwCount} /btw`);
         if (s.compactionCount > 0) healthParts.push(`${s.compactionCount} compact`);
         if (s.errorCount > 0) healthParts.push(`${s.errorCount} err`);
         $('kpi-steps-sub').textContent = healthParts.join(' · ');
@@ -1346,10 +1519,13 @@
     }
 
     const modelStepCount = fSteps.filter((st) => st.type === 'PLANNER_RESPONSE').length;
+    const cpStepCount = fSteps.filter((st) => st.type === 'CHECKPOINT').length;
     const toolResCount = fSteps.filter((st) => st.type === 'GENERIC').length;
     const errCount = fSteps.filter((st) => st.hasError).length;
     $('kpi-steps').textContent = `${modelStepCount} model`;
-    const parts = [`${toolResCount} tools`, `${state.selectedModels.size} model${state.selectedModels.size === 1 ? '' : 's'}`];
+    const parts = [`${toolResCount} tools`];
+    if (cpStepCount > 0) parts.push(`${cpStepCount} compact`);
+    parts.push(`${state.selectedModels.size} model${state.selectedModels.size === 1 ? '' : 's'}`);
     if (errCount > 0) parts.push(`${errCount} err`);
     $('kpi-steps-sub').textContent = parts.join(' · ');
   }
@@ -1368,10 +1544,11 @@
         if (!m || !m.model) continue;
         let entry = map.get(m.model);
         if (!entry) {
-          entry = { model: m.model, steps: 0, newInput: 0, cacheRead: 0, output: 0 };
+          entry = { model: m.model, steps: 0, compactions: 0, newInput: 0, cacheRead: 0, output: 0 };
           map.set(m.model, entry);
         }
         entry.steps += m.steps || 0;
+        entry.compactions += m.compactions || 0;
         entry.newInput += m.newInput || 0;
         entry.cacheRead += m.cacheRead || 0;
         entry.output += m.output || 0;
@@ -1381,13 +1558,16 @@
     for (const sub of d.subagents || []) {
       add(subagentModels(sub));
     }
+    for (const btw of getSideQuestions(d)) {
+      add(subagentModels(btw));
+    }
     return [...map.values()].sort((a, b) => b.steps - a.steps);
   }
 
   function getActiveBreakdown(d) {
     const s = activeSummary(d);
     const comb = activeCombinedTotals(d);
-    const hasSubs = (d.subagents || []).length > 0 && comb;
+    const hasSubs = hasChildSessions(d) && comb;
     const useCombined = hasSubs && state.breakdownScope === 'combined';
     const models = getScopeModels(d);
     const filtered = isModelFiltered();
@@ -1438,10 +1618,10 @@
 
     if (info.hasSubs) {
       scopeToggle.classList.remove('hidden');
-      const subCount = d.subagents.length;
+      const childSummary = formatChildCounts((d.subagents || []).length, getSideQuestions(d).length);
       scopeToggle.querySelectorAll('[data-breakdown-scope]').forEach((btn) => {
         const isComb = btn.dataset.breakdownScope === 'combined';
-        if (isComb) btn.textContent = `Combined (+${subCount})`;
+        if (isComb) btn.textContent = `Combined (+${childSummary})`;
         btn.classList.toggle('active', (isComb && info.useCombined) || (!isComb && !info.useCombined));
       });
     } else {
@@ -1587,7 +1767,10 @@
         return `
           <tr class="${rowCls}"${clickAttr} title="${info.models.length > 1 ? `Click to filter by ${esc(m.model)}` : esc(m.model)}">
             <td class="model-name-cell">${esc(shortModel(m.model))}</td>
-            <td class="num token-share-muted">${fmtExact(m.steps)}</td>
+            <td class="num token-share-muted">
+              ${fmtExact(m.steps)}
+              ${m.compactions > 0 ? `<span class="cell-sub-pct">${m.compactions} compact</span>` : ''}
+            </td>
             <td class="num" style="color:var(--ci-cache)">
               ${fmtExact(mCache)}
               <span class="cell-sub-pct">${fmtShare(mCache, sumCache)}</span>
@@ -1633,23 +1816,24 @@
       `;
     }
 
-    body.innerHTML = rowsHtml + usdStripHtml + modelsHtml;
-    const det = body.querySelector('[data-models-details]');
-    if (det) {
-      det.addEventListener('toggle', () => {
-        state.modelsOpen = det.open;
+    patchHtmlIfChanged(body, rowsHtml + usdStripHtml + modelsHtml, (el) => {
+      const det = el.querySelector('[data-models-details]');
+      if (det) {
+        det.addEventListener('toggle', () => {
+          state.modelsOpen = det.open;
+        });
+      }
+      el.querySelectorAll('[data-model-row]').forEach((row) => {
+        row.addEventListener('click', () => toggleModelFilter(row.dataset.modelRow));
       });
-    }
-    body.querySelectorAll('[data-model-row]').forEach((row) => {
-      row.addEventListener('click', () => toggleModelFilter(row.dataset.modelRow));
-    });
-    body.querySelectorAll('[data-clear-model-filter]').forEach((btn) => {
-      btn.addEventListener('click', clearModelFilter);
-    });
-    body.querySelectorAll('[data-open-rates]').forEach((btn) => {
-      btn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        toggleRatesEditor(true, btn.dataset.openRates || '');
+      el.querySelectorAll('[data-clear-model-filter]').forEach((btn) => {
+        btn.addEventListener('click', clearModelFilter);
+      });
+      el.querySelectorAll('[data-open-rates]').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          toggleRatesEditor(true, btn.dataset.openRates || '');
+        });
       });
     });
   }
@@ -1663,6 +1847,7 @@
     };
     addModels(d?.summaryAll?.modelsUsed || d?.summary?.modelsUsed);
     for (const sub of d?.subagents || []) addModels(sub.modelsUsedAll || sub.modelsUsed);
+    for (const btw of getSideQuestions(d)) addModels(btw.modelsUsedAll || btw.modelsUsed);
     const savedKeys = Object.keys(state.usdRates?.models || {});
     const allKeys = [...new Set([...activeKeys, ...savedKeys])];
     return { activeKeys, allKeys };
@@ -1830,8 +2015,10 @@
           freshEl.title = fresh.title;
         }
         if (state.data) {
+          state.ratesVersion++;
           renderKpis(state.data);
           renderTokenBreakdown(state.data);
+          renderCompactions(state.data);
           renderSubagents(state.data);
           renderSteps(state.data);
         }
@@ -1842,10 +2029,12 @@
       btn.addEventListener('click', () => {
         delete state.usdRates.models[btn.dataset.clearRate];
         persistRatesToDisk(true);
+        state.ratesVersion++;
         renderRatesEditor(state.data);
         if (state.data) {
           renderKpis(state.data);
           renderTokenBreakdown(state.data);
+          renderCompactions(state.data);
           renderSubagents(state.data);
           renderSteps(state.data);
         }
@@ -1858,9 +2047,11 @@
         state.usdRates.useFallback = fbChk.checked;
         panel.querySelectorAll('[data-fb-field]').forEach((el) => { el.disabled = !fbChk.checked; });
         persistRatesToDisk(true);
+        state.ratesVersion++;
         if (state.data) {
           renderKpis(state.data);
           renderTokenBreakdown(state.data);
+          renderCompactions(state.data);
           renderSubagents(state.data);
           renderSteps(state.data);
         }
@@ -1871,9 +2062,11 @@
       inp.addEventListener('input', () => {
         state.usdRates.fallback[inp.dataset.fbField] = parseRateNum(inp.value);
         persistRatesToDisk(false);
+        state.ratesVersion++;
         if (state.data) {
           renderKpis(state.data);
           renderTokenBreakdown(state.data);
+          renderCompactions(state.data);
           renderSubagents(state.data);
           renderSteps(state.data);
         }
@@ -1939,6 +2132,15 @@
         return Math.max(0, Math.min(1, (ct - tMin) / tSpan));
       }
     }
+    if (Number.isInteger(cp.lineIndex)) {
+      const exactIdx = points.findIndex((p) => p.lineIndex === cp.lineIndex);
+      if (exactIdx !== -1) {
+        if (axis === 'time' && tSpan > 0) {
+          return (ts[exactIdx] - tMin) / tSpan;
+        }
+        return (exactIdx + 1) / Math.max(1, n);
+      }
+    }
     let posIdx = points.findIndex((p) => p.stepIndex > cp.stepIndex);
     if (posIdx === -1) posIdx = n;
     if (axis === 'time' && tSpan > 0) {
@@ -1946,6 +2148,12 @@
       return (ts[refIdx] - tMin) / tSpan;
     }
     return posIdx / Math.max(1, n);
+  }
+
+  function getFilteredCompactions(d) {
+    return (d?.compactions || []).filter(
+      (cp) => (state.showUndone || !cp.undone) && (!isModelFiltered() || (cp.model && state.selectedModels.has(cp.model)))
+    );
   }
 
   function computePresetView(d, preset) {
@@ -1964,11 +2172,14 @@
     } else if (preset === 'last50') {
       startIdx = Math.max(0, n - 50);
     } else if (preset === 'sinceCompact') {
-      const cps = d.compactions || [];
+      const cps = getFilteredCompactions(d);
       if (cps.length > 0) {
         const lastCp = cps[cps.length - 1];
-        const idx = points.findIndex((p) => p.stepIndex > lastCp.stepIndex);
-        startIdx = idx > 0 ? Math.max(0, idx - 2) : Math.max(0, n - 25);
+        const exactIdx = Number.isInteger(lastCp.lineIndex)
+          ? points.findIndex((p) => p.lineIndex === lastCp.lineIndex)
+          : -1;
+        const idx = exactIdx !== -1 ? exactIdx : points.findIndex((p) => p.stepIndex > lastCp.stepIndex);
+        startIdx = idx > 0 ? Math.max(0, idx - 1) : Math.max(0, n - 25);
       }
     }
     if (startIdx <= 0) return { start: 0, end: 1 };
@@ -2027,7 +2238,7 @@
     const minimapWrap = $('minimap-wrap');
     const tooltip = $('chart-tooltip');
     const points = getFilteredChartPoints(d);
-    const compactions = (d.compactions || []).filter((cp) => state.showUndone || !cp.undone);
+    const compactions = getFilteredCompactions(d);
 
     // Update legend & preset button UI state
     $('chart-legend').querySelectorAll('[data-series]').forEach((btn) => {
@@ -2215,7 +2426,11 @@
         const b = Math.min(bucketCount - 1, Math.max(0, Math.floor(rel * bucketCount)));
         const p = points[idx];
         const val = visibleValue(p);
-        if (!buckets[b] || val >= buckets[b].val) {
+        const cur = buckets[b];
+        const preferNew = !cur
+          || (p.isCompaction && !cur.p.isCompaction)
+          || ((Boolean(p.isCompaction) === Boolean(cur.p.isCompaction)) && val >= cur.val);
+        if (preferNew) {
           buckets[b] = { p, val };
         }
       }
@@ -2251,6 +2466,19 @@
       }
       if (hOut > 0.35) {
         barParts.push(`<rect x="${x.toFixed(1)}" y="${yOut.toFixed(1)}" width="${barW.toFixed(1)}" height="${hOut.toFixed(1)}" fill="var(--ci-out)" rx="${barW >= 4 ? 1 : 0}"${opAttr} />`);
+      }
+      const totalH = hCache + hNew + hOut;
+      if (p.isCompaction && totalH > 0.35) {
+        const yTop = padT + plotH - totalH;
+        const rx = barW >= 4 ? 1 : 0;
+        barParts.push(
+          `<rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${totalH.toFixed(1)}" fill="none" stroke="var(--ci-cp)" stroke-width="1.25" rx="${rx}"${opAttr} />`
+        );
+        const capH = 2.5;
+        const capY = Math.max(padT - 1, yTop - capH);
+        barParts.push(
+          `<rect x="${(x - 0.5).toFixed(1)}" y="${capY.toFixed(1)}" width="${(barW + 1).toFixed(1)}" height="${capH}" fill="var(--ci-cp)" rx="0.8"${opAttr} />`
+        );
       }
     }
     parts.push(`<g clip-path="url(#ci-plot-clip)">${barParts.join('')}</g>`);
@@ -2331,7 +2559,18 @@
     // Meta strip (visible slice summary + model-switch notice when dense)
     const firstP = points[visibleIndices[0]];
     const lastP = points[visibleIndices[visibleIndices.length - 1]];
-    const rangeLeft = `Showing ${visibleIndices.length} of ${n} model steps (#${firstP.stepIndex}–#${lastP.stepIndex})`;
+    let totalCpBars = 0;
+    for (const p of points) {
+      if (p.isCompaction) totalCpBars++;
+    }
+    let visCpBars = 0;
+    for (const idx of visibleIndices) {
+      if (points[idx].isCompaction) visCpBars++;
+    }
+    const cpSuffix = totalCpBars > 0
+      ? (visibleIndices.length === n ? ` (incl. ${totalCpBars} compact)` : ` (incl. ${visCpBars}/${totalCpBars} compact)`)
+      : '';
+    const rangeLeft = `Showing ${visibleIndices.length} of ${n} ${totalCpBars > 0 ? 'steps' : 'model steps'}${cpSuffix} (#${firstP.stepIndex}–#${lastP.stepIndex})`;
     const rangeRightParts = [];
     if (hasRealTime) {
       rangeRightParts.push(`${fmtTickTime(visStartMs, multiDay, false)} → ${fmtTickTime(visEndMs, multiDay, false)}`);
@@ -2347,11 +2586,17 @@
       stepByUid.set(stepUid(st), st);
     }
 
+    const cpByUid = new Map();
+    const visibleAllCps = (d.compactions || []).filter((c) => state.showUndone || !c.undone);
+    visibleAllCps.forEach((cp, i) => {
+      cpByUid.set(stepUid(cp), { cp, num: i + 1 });
+    });
+
     chartCtx = {
       W, H, padL, padR, padT, padB, plotW, plotH,
       viewStart, viewEnd, viewSpan, axis,
       points, n, ts, hasRealTime, tMin, tSpan,
-      visibleIndices, maxVal, stepByUid,
+      visibleIndices, maxVal, stepByUid, cpByUid,
     };
 
     renderMinimap(d, chartCtx);
@@ -2412,7 +2657,7 @@
     }
 
     if (state.chartSeries.cp) {
-      for (const cp of (d.compactions || []).filter((c) => state.showUndone || !c.undone)) {
+      for (const cp of getFilteredCompactions(d)) {
         const u = compactionNormX(cp, points, n, axis, ts, tMin, tSpan);
         const x = u * W;
         parts.push(`<line x1="${x.toFixed(1)}" y1="0" x2="${x.toFixed(1)}" y2="${H}" stroke="var(--ci-cp)" stroke-width="1" opacity="0.8" />`);
@@ -2466,6 +2711,7 @@
       chLine.setAttribute('x2', x.toFixed(1));
       chDot.setAttribute('cx', x.toFixed(1));
       chDot.setAttribute('cy', y.toFixed(1));
+      chDot.setAttribute('fill', p.isCompaction ? 'var(--ci-cp)' : 'var(--ci-primary)');
     }
 
     const timeLine = ctx.hasRealTime
@@ -2473,12 +2719,22 @@
       : '';
     const stepEst = estimateTokensUsd(p.model, p.cacheReadTokens, p.inputTokens, p.outputTokens);
     const stepObj = ctx.stepByUid?.get(stepUid(p)) || null;
-    const preview = stepObj?.preview || '';
+    const cpMeta = p.isCompaction ? ctx.cpByUid?.get(stepUid(p)) : null;
+    const cpObj = cpMeta?.cp || null;
+    const preview = stepObj?.preview || cpObj?.preview || '';
+    const modelLabel = p.model ? `${p.modelInferred ? '~' : ''}${shortModel(p.model)}` : '';
+    const titleHtml = p.isCompaction
+      ? `<span style="color:var(--ci-cp)">Compaction${cpMeta ? ` #${cpMeta.num}` : ''}</span> · Step #${p.stepIndex}${modelLabel ? ` · ${esc(modelLabel)}` : ''}`
+      : `Step #${p.stepIndex}${modelLabel ? ` · ${esc(modelLabel)}` : ''}`;
+    const cpDeltaRow = cpObj && cpObj.afterContext != null
+      ? `<div class="tt-row"><span style="color:var(--ci-cp)">Context reset</span><strong>${fmtTok(cpObj.beforeContext)} → ${fmtTok(cpObj.afterContext)} (${cpObj.savedTokens >= 0 ? '-' : '+'}${fmtTok(Math.abs(cpObj.savedTokens))})</strong></div>`
+      : '';
 
     tooltip.innerHTML = `
-      <div class="tt-title">Step #${p.stepIndex} · ${esc(shortModel(p.model))}${p.undone ? ' <span class="pill pill-sys">Undone</span>' : ''}</div>
+      <div class="tt-title">${titleHtml}${p.undone ? ' <span class="pill pill-sys">Undone</span>' : ''}</div>
       ${timeLine ? `<div class="tt-sub">${esc(timeLine)}</div>` : ''}
       ${preview ? `<div class="tt-preview">${esc(preview)}</div>` : ''}
+      ${cpDeltaRow}
       <div class="tt-row"><span>Total context</span><strong>${fmtExact(p.totalContext)}</strong></div>
       <div class="tt-row"><span style="color:var(--ci-cache)">Cached read</span><span>${fmtExact(p.cacheReadTokens)}</span></div>
       <div class="tt-row"><span style="color:var(--ci-new)">New input</span><span>${fmtExact(p.inputTokens)}</span></div>
@@ -2567,7 +2823,7 @@
           const mTot = (m.cacheRead || 0) + (m.newInput || 0) + (m.output || 0);
           const mEst = usd.perModel.get(m.model);
           lines.push(
-            `- ${m.model} (${m.steps} steps): Total ${fmtExact(mTot)} (${fmtShare(mTot, sTot)})${mEst ? ` · ${fmtUsd(mEst.totalUsd)}` : ''} | Cached ${fmtExact(m.cacheRead)} (${fmtShare(m.cacheRead, sCache)}) | New ${fmtExact(m.newInput)} (${fmtShare(m.newInput, sNew)}) | Out ${fmtExact(m.output)} (${fmtShare(m.output, sOut)})`
+            `- ${m.model} (${m.steps} steps${m.compactions > 0 ? `, ${m.compactions} compact` : ''}): Total ${fmtExact(mTot)} (${fmtShare(mTot, sTot)})${mEst ? ` · ${fmtUsd(mEst.totalUsd)}` : ''} | Cached ${fmtExact(m.cacheRead)} (${fmtShare(m.cacheRead, sCache)}) | New ${fmtExact(m.newInput)} (${fmtShare(m.newInput, sNew)}) | Out ${fmtExact(m.output)} (${fmtShare(m.output, sOut)})`
           );
         }
       }
@@ -2807,7 +3063,7 @@
 
     const body = $('body-compactions');
     if (totalCount === 0) {
-      body.innerHTML = '<div class="muted-note">No compactions, rewinds, truncations, or model errors in this conversation.</div>';
+      patchHtmlIfChanged(body, '<div class="muted-note">No compactions, rewinds, truncations, or model errors in this conversation.</div>');
       return;
     }
 
@@ -2864,17 +3120,35 @@
         ? `<div class="md-body${isTall ? ' expanded' : ''}">${renderMarkdown(summaryText)}</div>`
         : `<pre class="code-block${isTall ? ' expanded' : ''}">${esc(summaryText)}${!fullData && cp.summaryTruncated ? '\n… (truncated)' : ''}</pre>`;
 
+      const cpModelPill = cp.model
+        ? `<span class="pill pill-mono"${cp.modelInferred ? ` title="Inferred from previous model step (${esc(cp.model)})"` : ` title="${esc(cp.model)}"`}>${cp.modelInferred ? '~' : ''}${esc(shortModel(cp.model))}</span>`
+        : '';
+      const cpEst = cp.totalContext != null
+        ? estimateTokensUsd(cp.model, cp.cacheReadTokens, cp.inputTokens, cp.outputTokens)
+        : null;
+      const cpTokHtml = cp.totalContext != null
+        ? `<div class="step-tokens-inline" style="margin-top:4px">
+             <span style="color:var(--ci-cache)">${fmtTok(cp.cacheReadTokens)} cached</span>
+             <span style="color:var(--ci-new)">+${fmtTok(cp.inputTokens)} new</span>
+             <span style="color:var(--ci-out)">${fmtTok(cp.outputTokens)} out</span>
+             <span>(${fmtPct(cp.cacheHitRate)})</span>
+             ${cpEst ? `<span class="usd-val">· ${fmtUsd(cpEst.totalUsd)}</span>` : ''}
+           </div>`
+        : '';
+
       html.push(`
         <div class="event-card">
           <div class="event-head">
             <div class="step-row-left">
               <span class="pill pill-cp">Compaction #${idx + 1}</span>
+              ${cpModelPill}
               ${cp.undone ? '<span class="pill pill-sys">Undone</span>' : ''}
               <span class="step-idx">Step #${cp.stepIndex}</span>
               <span class="step-time">${esc(fmtTime(cp.createdAt))}</span>
             </div>
             <span class="event-delta ${cp.savedTokens > 0 ? 'saved' : ''}">${esc(deltaStr)}</span>
           </div>
+          ${cpTokHtml}
           <div class="event-preview">${esc(cp.preview)}</div>
           <details class="inline-details" data-cp-details="${uid}" data-cp-step="${cp.stepIndex}" ${isOpen ? 'open' : ''}>
             <summary>View full compaction summary</summary>
@@ -2932,52 +3206,61 @@
       `);
     }
 
-    body.innerHTML = html.join('');
-    bindJumpButtons(body);
-    bindContentControls(body);
+    patchHtmlIfChanged(body, html.join(''), (el) => {
+      bindJumpButtons(el);
+      bindContentControls(el);
 
-    body.querySelectorAll('[data-toggle-undone-card]').forEach((btn) => {
-      btn.addEventListener('click', () => setShowUndone(!state.showUndone));
-    });
-
-    body.querySelectorAll('[data-cp-details]').forEach((el) => {
-      el.addEventListener('toggle', () => {
-        const uid = Number(el.dataset.cpDetails);
-        const stIdx = Number(el.dataset.cpStep);
-        if (el.open) {
-          state.openCompactions.add(uid);
-          ensureFullStep(uid, stIdx);
-        } else {
-          state.openCompactions.delete(uid);
-        }
+      el.querySelectorAll('[data-toggle-undone-card]').forEach((btn) => {
+        btn.addEventListener('click', () => setShowUndone(!state.showUndone));
       });
-    });
 
-    body.querySelectorAll('[data-copy-cp]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const uid = Number(btn.dataset.copyCp);
-        const fullData = state.fullSteps.get(uid)?.data;
-        const cp = cps.find((c) => stepUid(c) === uid);
-        const text = fullData ? fullData.content : (cp?.summary || '');
-        try {
-          await navigator.clipboard.writeText(text);
-          btn.textContent = 'Copied!';
-          setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
-        } catch {
-          btn.textContent = 'Failed';
-        }
+      el.querySelectorAll('[data-cp-details]').forEach((det) => {
+        det.addEventListener('toggle', () => {
+          const uid = Number(det.dataset.cpDetails);
+          const stIdx = Number(det.dataset.cpStep);
+          if (det.open) {
+            state.openCompactions.add(uid);
+            ensureFullStep(uid, stIdx);
+          } else {
+            state.openCompactions.delete(uid);
+          }
+        });
+      });
+
+      el.querySelectorAll('[data-copy-cp]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const uid = Number(btn.dataset.copyCp);
+          const fullData = state.fullSteps.get(uid)?.data;
+          const cp = cps.find((c) => stepUid(c) === uid);
+          const text = fullData ? fullData.content : (cp?.summary || '');
+          try {
+            await navigator.clipboard.writeText(text);
+            btn.textContent = 'Copied!';
+            setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+          } catch {
+            btn.textContent = 'Failed';
+          }
+        });
       });
     });
   }
 
   function renderSubagents(d) {
     const subs = d.subagents || [];
+    const btws = getSideQuestions(d);
     const c = activeCombinedTotals(d);
-    $('badge-subagents').textContent = String(subs.length);
+    const badge = $('badge-subagents');
+    if (subs.length > 0 && btws.length > 0) {
+      badge.textContent = `${subs.length} · ${btws.length} /btw`;
+    } else if (btws.length > 0) {
+      badge.textContent = `${btws.length} /btw`;
+    } else {
+      badge.textContent = String(subs.length);
+    }
     const body = $('body-subagents');
 
-    if (subs.length === 0) {
-      body.innerHTML = '<div class="muted-note">No subagents spawned in this conversation.</div>';
+    if (subs.length === 0 && btws.length === 0) {
+      patchHtmlIfChanged(body, '<div class="muted-note">No subagents or /btw side questions in this conversation.</div>');
       return;
     }
 
@@ -2985,12 +3268,15 @@
     if (c) {
       const combinedUsd = computeModelsUsdSummary(mergeModelsUsed(d));
       const nestedNote = c.nestedSubagentCount > 0 ? `, ${c.nestedSubagentCount} nested` : '';
+      const scopeParts = [];
+      if (subs.length > 0) scopeParts.push(`${subs.length} Subagent${subs.length === 1 ? '' : 's'}${nestedNote}`);
+      if (btws.length > 0) scopeParts.push(`${btws.length} /btw`);
       const usdPill = combinedUsd.hasAnyPriced
         ? `<span class="pill pill-usd" title="${combinedUsd.isPartial ? `Partial estimate covering ${fmtShare(combinedUsd.pricedTokens, combinedUsd.consideredTokens)} of tokens (${combinedUsd.pricedModels}/${combinedUsd.consideredModels} models)` : 'Estimated combined USD based on configured rates'}">${combinedUsd.isPartial ? '~' : ''}${fmtUsd(combinedUsd.totalUsd)}${combinedUsd.isPartial ? '*' : ''}</span>`
         : '';
       html.push(`
         <div class="rollup-strip">
-          <span><strong>Combined (Main + ${subs.length} Subagent${subs.length === 1 ? '' : 's'}${nestedNote})</strong></span>
+          <span><strong>Combined (Main + ${scopeParts.join(' + ')})</strong></span>
           <span class="rollup-stats">${fmtTok(c.totalTokensProcessed)} tok · ${fmtTok(c.totalNewInput)} new · ${fmtTok(c.totalCacheRead)} cached (${fmtPct(c.overallCacheHitRate)}) · ${fmtTok(c.totalOutput)} out ${usdPill}</span>
         </div>
       `);
@@ -3053,13 +3339,55 @@
       `);
     });
 
-    body.innerHTML = html.join('');
-    body.querySelectorAll('[data-open-conv]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const target = btn.dataset.openConv;
-        if (target && window.sidecar?.ui?.toggleConversation) {
-          window.sidecar.ui.toggleConversation(target);
-        }
+    if (btws.length > 0) {
+      if (subs.length > 0) {
+        html.push(`<div class="btw-section-heading"><span class="pill pill-btw">/btw</span> Side Questions (${btws.length})</div>`);
+      }
+      btws.forEach((btw) => {
+        const models = subagentModels(btw);
+        const btwUsd = computeModelsUsdSummary(models);
+        const modelPills = models.length > 0
+          ? models.slice(0, 2).map((m) => `<span class="pill pill-mono" title="${esc(m.model)}">${esc(shortModel(m.model))}</span>`).join('')
+          : (btw.model ? `<span class="pill pill-mono">${esc(shortModel(btw.model))}</span>` : '');
+        const btwUsdPill = btwUsd.hasAnyPriced
+          ? `<span class="pill pill-usd" title="Estimated USD for this /btw thread">${btwUsd.isPartial ? '~' : ''}${fmtUsd(btwUsd.totalUsd)}${btwUsd.isPartial ? '*' : ''}</span>`
+          : '';
+        const dotCls = btw.errorCount > 0 ? 'error' : btw.status === 'running' ? 'alive' : '';
+        const tokInfo = `${fmtTok(btw.totalNewInput)} new · ${fmtTok(btw.totalCacheRead)} cached (${fmtPct(btw.overallCacheHitRate)}) · ${fmtTok(btw.totalOutput)} out · ${btw.totalSteps} steps`;
+        html.push(`
+          <div class="subagent-card">
+            <div class="subagent-info">
+              <div class="subagent-title">
+                <span class="status-dot ${dotCls}" title="Status: ${esc(btw.status)}"></span>
+                <span class="pill pill-btw">/btw</span>
+                <span>${esc(btw.questionPreview)}</span>
+                ${modelPills}
+                ${btwUsdPill}
+                <span class="step-idx">@ #${btw.forkStepIndex}</span>
+              </div>
+              <div class="subagent-meta">${esc(tokInfo)}${btw.createdAt ? ` · ${esc(fmtTime(btw.createdAt))}` : ''}</div>
+              ${btw.answerPreview ? `<div class="btw-answer-preview">A: ${esc(btw.answerPreview)}</div>` : ''}
+            </div>
+            <button class="secondary-btn" type="button" data-jump-btw="${esc(btw.conversationId)}">Inspect</button>
+          </div>
+        `);
+      });
+    }
+
+    patchHtmlIfChanged(body, html.join(''), (el) => {
+      el.querySelectorAll('[data-open-conv]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = btn.dataset.openConv;
+          if (target && window.sidecar?.ui?.toggleConversation) {
+            window.sidecar.ui.toggleConversation(target);
+          }
+        });
+      });
+      el.querySelectorAll('[data-jump-btw]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = btn.dataset.jumpBtw;
+          if (target) jumpToBtw(target);
+        });
       });
     });
   }
@@ -3074,7 +3402,7 @@
 
     const body = $('body-tools');
     if (tools.length === 0) {
-      body.innerHTML = '<div class="muted-note">No tool calls recorded in this conversation yet.</div>';
+      patchHtmlIfChanged(body, '<div class="muted-note">No tool calls recorded in this conversation yet.</div>');
       return;
     }
 
@@ -3114,25 +3442,196 @@
       failedHtml = `<div class="failed-list"><div class="failed-title">Failed Tool Calls (${failed.length})</div>${items}</div>`;
     }
 
-    body.innerHTML = rows.join('') + failedHtml;
-    bindJumpButtons(body);
+    patchHtmlIfChanged(body, rows.join('') + failedHtml, (el) => {
+      bindJumpButtons(el);
+    });
   }
 
-  // ---------- Steps Timeline ----------
+  // ---------- Steps Timeline (Keyed DOM reconciliation — zero scroll resets on live poll) ----------
   const FILTER_DEFS = [
     { id: 'all', label: 'All', match: () => true },
     { id: 'model', label: 'Model', match: (st) => st.type === 'PLANNER_RESPONSE' },
     { id: 'tools', label: 'Tools', match: (st) => st.type === 'GENERIC' },
     { id: 'user', label: 'User', match: (st) => st.type === 'USER_INPUT' },
+    { id: 'btw', label: '/btw', match: (st) => st.type === 'SIDE_QUESTION' },
     { id: 'checkpoint', label: 'Checkpoints', match: (st) => st.type === 'CHECKPOINT' },
     { id: 'system', label: 'System', match: (st) => st.type === 'SYSTEM_MESSAGE' },
     { id: 'errors', label: 'Errors', match: (st) => st.hasError },
     { id: 'undone', label: 'Undone', match: (st) => Boolean(st.undone), onlyWhenUndone: true },
   ];
 
-  function renderSteps(d) {
+  function captureStepsScrollAnchor(listEl) {
+    if (state.activeTab !== 'steps' || !listEl || window.scrollY <= 40) return null;
+    const header = document.querySelector('.header');
+    const headerBottom = header ? header.getBoundingClientRect().bottom : 0;
+    const cards = listEl.children;
+    for (let i = 0; i < cards.length; i++) {
+      const card = cards[i];
+      const key = card?.dataset?.stepCard;
+      if (!key) continue;
+      const rect = card.getBoundingClientRect();
+      if (rect.bottom > headerBottom + 4) {
+        return { key, top: rect.top };
+      }
+    }
+    return null;
+  }
+
+  function computeCardRenderKey(item) {
+    if (item.type === 'SIDE_QUESTION') {
+      const btw = item.btw;
+      const key = `btw:${btw.conversationId}`;
+      const isOpen = state.expandedSteps.has(key);
+      const fullEntry = state.fullSteps.get(key);
+      const viewKey = `btw:${btw.conversationId}`;
+      const mode = getViewMode(viewKey, 'PLANNER_RESPONSE');
+      const isTall = state.expandedHeights.has(viewKey);
+      const threadOpen = state.openBtwThreads.has(btw.conversationId);
+      return [
+        'btw', btw.conversationId, btw.status, btw.totalSteps, btw.totalTokensProcessed,
+        btw.answer.length, btw.errorCount, isOpen ? 1 : 0,
+        fullEntry ? `${fullEntry.status}:${fullEntry.data?.contentLength || 0}` : '',
+        mode, isTall ? 1 : 0, threadOpen ? 1 : 0, state.ratesVersion,
+      ].join('|');
+    }
+    const uid = stepUid(item);
+    const isOpen = state.expandedSteps.has(String(uid));
+    const isRaw = state.rawOpenSteps.has(uid);
+    const fullEntry = state.fullSteps.get(uid);
+    const viewKey = `step:${uid}`;
+    const mode = getViewMode(viewKey, item.type);
+    const isTall = state.expandedHeights.has(viewKey);
+    const thinkOpen = state.openThinking.has(uid);
+    return [
+      uid, item.stepIndex, item.status, item.undone ? 1 : 0, item.model, item.modelInferred ? 1 : 0,
+      item.totalContext ?? '', item.cacheReadTokens ?? '', item.inputTokens ?? '', item.outputTokens ?? '',
+      item.hasError ? 1 : 0, item.exitCode ?? '', (item.truncatedFields || []).length,
+      (item.preview || '').length, (item.content || '').length,
+      isOpen ? 1 : 0, isRaw ? 1 : 0,
+      fullEntry ? `${fullEntry.status}:${fullEntry.data?.contentLength || 0}:${fullEntry.data?.rawLength || 0}` : '',
+      isOpen ? mode : '', isOpen && isTall ? 1 : 0, isOpen && thinkOpen ? 1 : 0,
+      isOpen ? state.ratesVersion : 0,
+    ].join('|');
+  }
+
+  function bindStepCardEvents(cardEl, item) {
+    if (!cardEl) return;
+    if (item.type === 'SIDE_QUESTION') {
+      const btw = item.btw;
+      const key = `btw:${btw.conversationId}`;
+      const rowBtn = cardEl.querySelector('.step-row-btn');
+      if (rowBtn) {
+        rowBtn.addEventListener('click', () => {
+          if (state.expandedSteps.has(key)) {
+            state.expandedSteps.delete(key);
+            renderSteps(state.data);
+          } else {
+            state.expandedSteps.add(key);
+            renderSteps(state.data);
+            if (btw.answerTruncated) {
+              ensureFullBtwAnswer(btw);
+            }
+          }
+        });
+      }
+      cardEl.querySelector('[data-load-full-btw]')?.addEventListener('click', () => {
+        ensureFullBtwAnswer(btw, true);
+      });
+      cardEl.querySelector('[data-copy-btw-answer]')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        const fullData = state.fullSteps.get(key)?.data;
+        const text = fullData ? fullData.content : (btw.answer || '');
+        try {
+          await navigator.clipboard.writeText(text);
+          btn.textContent = 'Copied!';
+          setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+        } catch {
+          btn.textContent = 'Failed';
+        }
+      });
+      cardEl.querySelector('[data-btw-thread-details]')?.addEventListener('toggle', (ev) => {
+        if (ev.currentTarget.open) {
+          state.openBtwThreads.add(btw.conversationId);
+        } else {
+          state.openBtwThreads.delete(btw.conversationId);
+        }
+      });
+      bindContentControls(cardEl);
+      return;
+    }
+
+    const uid = stepUid(item);
+    const key = String(uid);
+    const rowBtn = cardEl.querySelector('.step-row-btn');
+    if (rowBtn) {
+      rowBtn.addEventListener('click', () => {
+        if (state.expandedSteps.has(key)) {
+          state.expandedSteps.delete(key);
+          renderSteps(state.data);
+        } else {
+          state.expandedSteps.add(key);
+          renderSteps(state.data);
+          if (needsFullLoad(item)) {
+            ensureFullStep(uid, item.stepIndex);
+          }
+        }
+      });
+    }
+
+    cardEl.querySelector('[data-load-full]')?.addEventListener('click', () => {
+      ensureFullStep(uid, item.stepIndex, true);
+    });
+
+    cardEl.querySelector('[data-thinking-details]')?.addEventListener('toggle', (ev) => {
+      if (ev.currentTarget.open) {
+        state.openThinking.add(uid);
+      } else {
+        state.openThinking.delete(uid);
+      }
+    });
+
+    cardEl.querySelector('[data-toggle-raw]')?.addEventListener('click', () => {
+      if (state.rawOpenSteps.has(uid)) {
+        state.rawOpenSteps.delete(uid);
+      } else {
+        state.rawOpenSteps.add(uid);
+      }
+      renderSteps(state.data);
+    });
+
+    cardEl.querySelector('[data-copy-raw]')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      const fullData = state.fullSteps.get(uid)?.data;
+      const text = fullData ? fullData.rawJson : (item.rawJson || '');
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = 'Copy JSON'; }, 1200);
+      } catch {
+        btn.textContent = 'Copy failed';
+      }
+    });
+
+    cardEl.querySelector('[data-copy-content]')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      const fullData = state.fullSteps.get(uid)?.data;
+      const text = fullData ? fullData.content : (item.content || '');
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+      } catch {
+        btn.textContent = 'Failed';
+      }
+    });
+
+    bindContentControls(cardEl);
+  }
+
+  function renderSteps(d, preserveScroll = true) {
     const allSteps = getModelFilteredSteps(d);
-    const totalUnfiltered = (d.steps || []).filter((st) => state.showUndone || !st.undone).length;
+    const totalUnfiltered = buildUnifiedStepItems(d).length;
     $('badge-steps').textContent = isModelFiltered()
       ? `${allSteps.length}/${totalUnfiltered}`
       : String(totalUnfiltered);
@@ -3144,12 +3643,13 @@
       const active = state.filter === def.id ? ' active' : '';
       return `<button class="chip-btn${active}" type="button" data-filter="${def.id}">${def.label} <span>${count}</span></button>`;
     }).join('');
-    $('step-filters').innerHTML = chipsHtml;
-    $('step-filters').querySelectorAll('[data-filter]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.filter = btn.dataset.filter;
-        state.stepLimit = STEP_PAGE_SIZE;
-        renderSteps(state.data);
+    patchHtmlIfChanged($('step-filters'), chipsHtml, (el) => {
+      el.querySelectorAll('[data-filter]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.filter = btn.dataset.filter;
+          state.stepLimit = STEP_PAGE_SIZE;
+          renderSteps(state.data, false);
+        });
       });
     });
 
@@ -3159,6 +3659,21 @@
     let filtered = allSteps.filter((st) => {
       if (!activeDef.match(st)) return false;
       if (!q) return true;
+      if (st.type === 'SIDE_QUESTION') {
+        const btw = st.btw;
+        return (
+          '/btw'.includes(q) ||
+          'btw'.includes(q) ||
+          String(btw.forkStepIndex).includes(q) ||
+          (btw.model || '').toLowerCase().includes(q) ||
+          (btw.question || '').toLowerCase().includes(q) ||
+          (btw.answer || '').toLowerCase().includes(q) ||
+          (btw.steps || []).some((subSt) =>
+            (subSt.pairedToolName || '').toLowerCase().includes(q) ||
+            (subSt.preview || '').toLowerCase().includes(q)
+          )
+        );
+      }
       return (
         String(st.stepIndex).includes(q) ||
         st.type.toLowerCase().includes(q) ||
@@ -3174,100 +3689,100 @@
       filtered = [...filtered].reverse();
     }
 
-    const visible = filtered.slice(0, state.stepLimit);
     const listEl = $('steps-list');
+    const scrollAnchor = preserveScroll ? captureStepsScrollAnchor(listEl) : null;
+
+    // If user is scrolled down reading an older step while newest steps arrive at top,
+    // keep the anchored step inside the mounted page window so it is never evicted.
+    if (scrollAnchor && state.newestFirst) {
+      const anchorPos = filtered.findIndex((it) => itemCardKey(it) === scrollAnchor.key);
+      if (anchorPos >= state.stepLimit) {
+        state.stepLimit = anchorPos + 25;
+      }
+    }
+
+    const visible = filtered.slice(0, state.stepLimit);
 
     if (visible.length === 0) {
-      listEl.innerHTML = '<div class="muted-note">No steps match the current filter.</div>';
+      if (listEl.dataset.emptyState !== '1') {
+        listEl.innerHTML = '<div class="muted-note">No steps match the current filter.</div>';
+        listEl.dataset.emptyState = '1';
+      }
       $('steps-footer').classList.add('hidden');
       return;
     }
 
-    listEl.innerHTML = visible.map((st) => renderStepItem(st)).join('');
+    if (listEl.dataset.emptyState === '1') {
+      listEl.innerHTML = '';
+      delete listEl.dataset.emptyState;
+    }
 
-    // Wire expand/collapse and inner drawer actions (keyed by unique lineIndex)
-    listEl.querySelectorAll('.step-row-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const uid = Number(btn.dataset.stepUid);
-        if (state.expandedSteps.has(uid)) {
-          state.expandedSteps.delete(uid);
-          renderSteps(state.data);
-        } else {
-          state.expandedSteps.add(uid);
-          const st = findStepByUid(allSteps, uid);
-          renderSteps(state.data);
-          if (needsFullLoad(st)) {
-            ensureFullStep(uid, st?.stepIndex);
-          }
+    // Keyed reconciliation: reuse unchanged DOM cards in place so reading position,
+    // open drawers, inner .md-body scrollbars, text selection, and focus never reset.
+    const existingByKey = new Map();
+    const toRemove = [];
+    for (const child of Array.from(listEl.children)) {
+      const k = child.dataset?.stepCard;
+      if (k) {
+        existingByKey.set(k, child);
+      } else {
+        toRemove.push(child);
+      }
+    }
+    for (const node of toRemove) node.remove();
+
+    const visibleKeys = new Set(visible.map((it) => itemCardKey(it)));
+    for (const [k, node] of existingByKey.entries()) {
+      if (!visibleKeys.has(k)) {
+        node.remove();
+        existingByKey.delete(k);
+      }
+    }
+
+    const tpl = document.createElement('template');
+    for (let i = 0; i < visible.length; i++) {
+      const item = visible[i];
+      const key = itemCardKey(item);
+      const rk = computeCardRenderKey(item);
+      const existing = existingByKey.get(key);
+      const refNode = listEl.children[i] || null;
+
+      if (existing && existing.dataset.renderKey === rk) {
+        if (existing !== refNode) {
+          listEl.insertBefore(existing, refNode);
         }
-      });
-    });
+        continue;
+      }
 
-    listEl.querySelectorAll('[data-load-full]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const uid = Number(btn.dataset.loadFull);
-        const st = findStepByUid(allSteps, uid);
-        ensureFullStep(uid, st?.stepIndex, true);
-      });
-    });
+      const innerScrolls = existing ? saveInnerScrollPositions(existing) : null;
+      const htmlStr = item.type === 'SIDE_QUESTION' ? renderBtwItem(item.btw) : renderStepItem(item);
+      tpl.innerHTML = htmlStr.trim();
+      const newEl = tpl.content.firstElementChild;
+      if (!newEl) continue;
+      newEl.dataset.renderKey = rk;
+      bindStepCardEvents(newEl, item);
 
-    listEl.querySelectorAll('[data-thinking-details]').forEach((el) => {
-      el.addEventListener('toggle', () => {
-        const uid = Number(el.dataset.thinkingDetails);
-        if (el.open) {
-          state.openThinking.add(uid);
-        } else {
-          state.openThinking.delete(uid);
+      if (existing) {
+        existing.replaceWith(newEl);
+        if (newEl !== listEl.children[i]) {
+          listEl.insertBefore(newEl, listEl.children[i] || null);
         }
-      });
-    });
+        restoreInnerScrollPositions(newEl, innerScrolls);
+      } else {
+        listEl.insertBefore(newEl, refNode);
+      }
+    }
 
-    listEl.querySelectorAll('[data-toggle-raw]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const uid = Number(btn.dataset.toggleRaw);
-        if (state.rawOpenSteps.has(uid)) {
-          state.rawOpenSteps.delete(uid);
-        } else {
-          state.rawOpenSteps.add(uid);
+    // Restore exact pixel offset of the card the user was reading.
+    if (scrollAnchor) {
+      const anchorEl = listEl.querySelector(`[data-step-card="${CSS.escape(scrollAnchor.key)}"]`);
+      if (anchorEl) {
+        const delta = anchorEl.getBoundingClientRect().top - scrollAnchor.top;
+        if (Math.abs(delta) > 0.5) {
+          window.scrollBy(0, delta);
         }
-        renderSteps(state.data);
-      });
-    });
-
-    listEl.querySelectorAll('[data-copy-raw]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const uid = Number(btn.dataset.copyRaw);
-        const st = findStepByUid(allSteps, uid);
-        const fullData = state.fullSteps.get(uid)?.data;
-        const text = fullData ? fullData.rawJson : (st?.rawJson || '');
-        if (!text) return;
-        try {
-          await navigator.clipboard.writeText(text);
-          btn.textContent = 'Copied!';
-          setTimeout(() => { btn.textContent = 'Copy JSON'; }, 1200);
-        } catch {
-          btn.textContent = 'Copy failed';
-        }
-      });
-    });
-
-    listEl.querySelectorAll('[data-copy-content]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const uid = Number(btn.dataset.copyContent);
-        const st = findStepByUid(allSteps, uid);
-        const fullData = state.fullSteps.get(uid)?.data;
-        const text = fullData ? fullData.content : (st?.content || '');
-        try {
-          await navigator.clipboard.writeText(text);
-          btn.textContent = 'Copied!';
-          setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
-        } catch {
-          btn.textContent = 'Failed';
-        }
-      });
-    });
-
-    bindContentControls(listEl);
+      }
+    }
 
     const remaining = filtered.length - visible.length;
     const footer = $('steps-footer');
@@ -3279,11 +3794,189 @@
     }
   }
 
+  function renderBtwItem(btw) {
+    const key = `btw:${btw.conversationId}`;
+    const isOpen = state.expandedSteps.has(key);
+    const models = subagentModels(btw);
+    const btwUsd = computeModelsUsdSummary(models);
+    const modelLabel = btw.model ? shortModel(btw.model) : '';
+
+    const tokLine = btw.totalTokensProcessed > 0
+      ? `<div class="step-tokens-inline">
+           <span style="color:var(--ci-cache)">${fmtTok(btw.totalCacheRead)} cached</span>
+           <span style="color:var(--ci-new)">+${fmtTok(btw.totalNewInput)} new</span>
+           <span style="color:var(--ci-out)">${fmtTok(btw.totalOutput)} out</span>
+           <span>(${fmtPct(btw.overallCacheHitRate)})</span>
+           ${btwUsd.hasAnyPriced ? `<span class="usd-val">· ${btwUsd.isPartial ? '~' : ''}${fmtUsd(btwUsd.totalUsd)}</span>` : ''}
+         </div>`
+      : '';
+
+    const extraPills = [];
+    if (btw.status === 'running') {
+      extraPills.push('<span class="pill pill-new">running</span>');
+    }
+    if (btw.toolCallCount > 0) {
+      extraPills.push(`<span class="pill">${btw.toolCallCount} tool${btw.toolCallCount === 1 ? '' : 's'}</span>`);
+    }
+    if (btw.errorCount > 0) {
+      extraPills.push(`<span class="pill pill-err">${btw.errorCount} err</span>`);
+    }
+
+    return `
+      <div class="step-item btw${btw.errorCount > 0 ? ' has-error' : ''}" data-step-card="${esc(key)}">
+        <button class="step-row-btn" type="button" data-btw-id="${esc(btw.conversationId)}" aria-expanded="${isOpen}">
+          <div class="step-row-top">
+            <div class="step-row-left">
+              <span class="step-idx">@#${btw.forkStepIndex}</span>
+              <span class="pill pill-btw">/btw</span>
+              ${modelLabel ? `<span class="pill pill-mono" title="${esc(btw.model)}">${esc(modelLabel)}</span>` : ''}
+              <span class="pill">${btw.totalSteps} step${btw.totalSteps === 1 ? '' : 's'}</span>
+              ${extraPills.join('')}
+            </div>
+            <span class="step-time">${esc(fmtTime(btw.createdAt))}</span>
+          </div>
+          <div class="step-preview"><strong>Q:</strong> ${esc(btw.questionPreview)}</div>
+          ${btw.answerPreview ? `<div class="btw-answer-preview"><strong>A:</strong> ${esc(btw.answerPreview)}</div>` : ''}
+          ${tokLine}
+        </button>
+        ${isOpen ? renderBtwDrawer(btw) : ''}
+      </div>
+    `;
+  }
+
+  function renderBtwDrawer(btw) {
+    const key = `btw:${btw.conversationId}`;
+    const blocks = [];
+    const models = subagentModels(btw);
+    const btwUsd = computeModelsUsdSummary(models);
+    const fullEntry = state.fullSteps.get(key);
+    const fullData = fullEntry?.status === 'loaded' ? fullEntry.data : null;
+
+    if (btw.totalTokensProcessed > 0) {
+      blocks.push(`
+        <div class="drawer-grid">
+          <div class="drawer-stat"><div class="drawer-stat-k">Cached Read</div><div class="drawer-stat-v" style="color:var(--ci-cache)">${fmtExact(btw.totalCacheRead)}</div></div>
+          <div class="drawer-stat"><div class="drawer-stat-k">New Input</div><div class="drawer-stat-v" style="color:var(--ci-new)">${fmtExact(btw.totalNewInput)}</div></div>
+          <div class="drawer-stat"><div class="drawer-stat-k">Output</div><div class="drawer-stat-v" style="color:var(--ci-out)">${fmtExact(btw.totalOutput)}</div></div>
+          <div class="drawer-stat"><div class="drawer-stat-k">Total Tokens</div><div class="drawer-stat-v">${fmtExact(btw.totalTokensProcessed)}</div></div>
+          <div class="drawer-stat"><div class="drawer-stat-k">Cache Hit</div><div class="drawer-stat-v">${fmtPct(btw.overallCacheHitRate)}</div></div>
+          ${btwUsd.hasAnyPriced ? `<div class="drawer-stat"><div class="drawer-stat-k">Est. USD</div><div class="drawer-stat-v">${btwUsd.isPartial ? '~' : ''}${fmtUsd(btwUsd.totalUsd)}</div></div>` : ''}
+        </div>
+      `);
+    }
+
+    const meta = [
+      `side-question id: ${shortId(btw.conversationId)}`,
+      `forked at #${btw.forkStepIndex}`,
+      `status: ${btw.status}`,
+      btw.model ? `model: ${btw.model}` : '',
+      `${btw.modelSteps} model · ${btw.toolCallCount} tools`,
+    ].filter(Boolean);
+    blocks.push(`<div class="drawer-meta-row"><span class="muted-note">${esc(meta.join(' · '))}</span></div>`);
+
+    // Question block
+    blocks.push(`
+      <div>
+        <div class="drawer-label">/btw Request</div>
+        <div class="btw-question-box">${esc(btw.question || btw.questionPreview)}</div>
+      </div>
+    `);
+
+    // Answer block
+    const answerText = fullData ? fullData.content : btw.answer;
+    if (answerText) {
+      const viewKey = `btw:${btw.conversationId}`;
+      const mode = getViewMode(viewKey, 'PLANNER_RESPONSE');
+      const isTall = state.expandedHeights.has(viewKey);
+      const ansLen = fullData ? fullData.contentLength : answerText.length;
+      const isClipped = fullData ? fullData.contentCapped : btw.answerTruncated;
+      const bodyHtml = mode === 'md'
+        ? `<div class="md-body${isTall ? ' expanded' : ''}">${renderMarkdown(answerText)}</div>`
+        : `<pre class="code-block${isTall ? ' expanded' : ''}">${esc(answerText)}${isClipped ? '\n…' : ''}</pre>`;
+
+      let fullStatusPill = '';
+      if (fullEntry?.status === 'loading') {
+        fullStatusPill = '<span class="pill pill-new">Loading full…</span>';
+      } else if (fullData) {
+        fullStatusPill = `<span class="pill pill-cache">Full · ${esc(fullData.sourceFile)}</span>`;
+      } else if (btw.answerTruncated && btw.answerStepIndex != null) {
+        fullStatusPill = `<button class="mini-btn" type="button" data-load-full-btw>Load full</button>`;
+      }
+
+      blocks.push(`
+        <div>
+          <div class="content-toolbar">
+            <div class="content-toolbar-left">
+              <span class="drawer-label" style="margin:0">/btw Answer</span>
+              <span class="muted-note">${esc(fmtChars(ansLen))}</span>
+              ${fullStatusPill}
+            </div>
+            <div class="content-toolbar-right">
+              <div class="seg-toggle" role="group" aria-label="Format">
+                <button class="seg-btn${mode === 'md' ? ' active' : ''}" type="button" data-set-mode="${esc(viewKey)}" data-mode="md">Markdown</button>
+                <button class="seg-btn${mode === 'plain' ? ' active' : ''}" type="button" data-set-mode="${esc(viewKey)}" data-mode="plain">Plain</button>
+              </div>
+              <button class="mini-btn" type="button" data-toggle-height="${esc(viewKey)}">${isTall ? 'Collapse height' : 'Full height'}</button>
+              <button class="mini-btn" type="button" data-copy-btw-answer>Copy</button>
+            </div>
+          </div>
+          ${bodyHtml}
+        </div>
+      `);
+    } else if (btw.status === 'running') {
+      blocks.push('<div class="muted-note">Waiting for /btw answer…</div>');
+    }
+
+    // Internal /btw thread turns (tool calls, follow-up questions, intermediate replies)
+    const threadSteps = btw.steps || [];
+    if (threadSteps.length > 0) {
+      const threadOpen = state.openBtwThreads.has(btw.conversationId);
+      const turnsHtml = threadSteps.map((st) => {
+        const tokPart = st.totalContext != null
+          ? `<div class="step-tokens-inline"><span style="color:var(--ci-cache)">${fmtTok(st.cacheReadTokens)} cached</span><span style="color:var(--ci-new)">+${fmtTok(st.inputTokens)} new</span><span style="color:var(--ci-out)">${fmtTok(st.outputTokens)} out</span><span>(${fmtPct(st.cacheHitRate)})</span></div>`
+          : '';
+        const cleanReq = (raw) => {
+          const s = String(raw || '').trim();
+          const m = s.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+          return m ? m[1].trim() : s.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '').trim();
+        };
+        const bodyPreview = st.type === 'USER_INPUT'
+          ? (cleanReq(st.content) || st.preview)
+          : st.preview;
+        return `
+          <div class="btw-turn-card">
+            <div class="step-row-top">
+              <div class="step-row-left">
+                <span class="step-idx">#${st.stepIndex}</span>
+                ${typeBadge(st)}
+                ${st.model ? `<span class="pill pill-mono">${esc(shortModel(st.model))}</span>` : ''}
+                ${st.exitCode != null && st.exitCode !== 0 ? `<span class="pill pill-err">exit ${st.exitCode}</span>` : ''}
+              </div>
+              <span class="step-time">${esc(fmtTime(st.createdAt))}</span>
+            </div>
+            <div class="step-preview" style="white-space:normal">${esc(bodyPreview)}</div>
+            ${tokPart}
+          </div>
+        `;
+      }).join('');
+
+      blocks.push(`
+        <details class="inline-details" data-btw-thread-details ${threadOpen ? 'open' : ''}>
+          <summary>All ${threadSteps.length} steps in /btw thread</summary>
+          <div class="btw-thread-list">${turnsHtml}</div>
+        </details>
+      `);
+    }
+
+    return `<div class="step-drawer">${blocks.join('')}</div>`;
+  }
+
   function typeBadge(st) {
     switch (st.type) {
       case 'PLANNER_RESPONSE': return '<span class="pill pill-new">Model</span>';
       case 'GENERIC': return `<span class="pill">${esc(st.pairedToolName || 'Tool')}</span>`;
       case 'USER_INPUT': return '<span class="pill pill-cache">User</span>';
+      case 'SIDE_QUESTION': return '<span class="pill pill-btw">/btw</span>';
       case 'CHECKPOINT': return '<span class="pill pill-cp">Compaction</span>';
       case 'SYSTEM_MESSAGE': return '<span class="pill pill-sys">System</span>';
       case 'ERROR_MESSAGE': return '<span class="pill pill-err">Error</span>';
@@ -3293,7 +3986,8 @@
 
   function renderStepItem(st) {
     const uid = stepUid(st);
-    const isOpen = state.expandedSteps.has(uid);
+    const key = String(uid);
+    const isOpen = state.expandedSteps.has(key);
     const isRaw = state.rawOpenSteps.has(uid);
     const cls = [
       'step-item',
@@ -3325,6 +4019,10 @@
       extraPills.push(`<span class="pill pill-out">model switch</span>`);
     }
 
+    const modelPill = st.model
+      ? `<span class="pill pill-mono"${st.modelInferred ? ` title="Inferred from previous model step (${esc(st.model)})"` : ` title="${esc(st.model)}"`}>${st.modelInferred ? '~' : ''}${esc(shortModel(st.model))}</span>`
+      : '';
+
     return `
       <div class="${cls}" data-step-card="${uid}">
         <button class="step-row-btn" type="button" data-step-uid="${uid}" aria-expanded="${isOpen}">
@@ -3332,7 +4030,7 @@
             <div class="step-row-left">
               <span class="step-idx">#${st.stepIndex}</span>
               ${typeBadge(st)}
-              ${st.model ? `<span class="pill pill-mono">${esc(shortModel(st.model))}</span>` : ''}
+              ${modelPill}
               ${extraPills.join('')}
             </div>
             <span class="step-time">${esc(fmtTime(st.createdAt))}</span>
@@ -3371,7 +4069,7 @@
       `source: ${st.source || '—'}`,
       `status: ${st.status || '—'}`,
       st.undone ? `undone (rewind #${st.rewindId || 1})` : '',
-      st.model ? `model: ${st.model}` : '',
+      st.model ? `model: ${st.model}${st.modelInferred ? ' (inferred from previous step)' : ''}` : '',
       st.exitCode != null ? `exit_code: ${st.exitCode}` : '',
       st.errorCode ? `error_code: ${st.errorCode}` : '',
       st.truncatedFields?.length ? `truncated_fields: ${st.truncatedFields.join(', ')}` : '',
@@ -3521,15 +4219,16 @@
 
     const rawMatch = findStepByUid(state.data?.steps, targetUid);
     const uid = rawMatch ? stepUid(rawMatch) : targetUid;
+    const key = String(uid);
     if (rawMatch?.undone && !state.showUndone) {
       state.showUndone = true;
       if (state.data) renderAll();
     }
-    state.expandedSteps.add(uid);
+    state.expandedSteps.add(key);
 
     // Clear model filter only if the target step is hidden by it.
     let visiblePool = getModelFilteredSteps(state.data);
-    if (isModelFiltered() && !visiblePool.some((s) => stepUid(s) === uid)) {
+    if (isModelFiltered() && !visiblePool.some((s) => itemCardKey(s) === key)) {
       state.selectedModels.clear();
       if (state.data) {
         renderModelFilterBar(state.data);
@@ -3542,7 +4241,7 @@
 
     // Ensure the step is inside the mounted page window.
     const ordered = state.newestFirst ? [...visiblePool].reverse() : visiblePool;
-    const pos = ordered.findIndex((s) => stepUid(s) === uid);
+    const pos = ordered.findIndex((s) => itemCardKey(s) === key);
     if (pos >= state.stepLimit) {
       state.stepLimit = pos + 25;
     }
@@ -3555,7 +4254,48 @@
     }
 
     requestAnimationFrame(() => {
-      const card = document.querySelector(`[data-step-card="${uid}"]`);
+      const card = document.querySelector(`[data-step-card="${CSS.escape(key)}"]`);
+      if (card) {
+        card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        card.classList.add('highlight');
+        setTimeout(() => card.classList.remove('highlight'), 1600);
+      }
+    });
+  }
+
+  function jumpToBtw(btwConvId) {
+    if (!btwConvId || !state.data) return;
+    const key = `btw:${btwConvId}`;
+    state.filter = 'all';
+    state.search = '';
+    $('step-search').value = '';
+    state.expandedSteps.add(key);
+
+    let visiblePool = getModelFilteredSteps(state.data);
+    if (isModelFiltered() && !visiblePool.some((s) => itemCardKey(s) === key)) {
+      state.selectedModels.clear();
+      renderModelFilterBar(state.data);
+      renderKpis(state.data);
+      renderTokenBreakdown(state.data);
+      renderChart(state.data);
+      visiblePool = getModelFilteredSteps(state.data);
+    }
+
+    const ordered = state.newestFirst ? [...visiblePool].reverse() : visiblePool;
+    const pos = ordered.findIndex((s) => itemCardKey(s) === key);
+    if (pos >= state.stepLimit) {
+      state.stepLimit = pos + 25;
+    }
+
+    const btw = getSideQuestions(state.data).find((b) => b.conversationId === btwConvId);
+    setActiveTab('steps');
+    renderSteps(state.data);
+    if (btw?.answerTruncated) {
+      ensureFullBtwAnswer(btw);
+    }
+
+    requestAnimationFrame(() => {
+      const card = document.querySelector(`[data-step-card="${CSS.escape(key)}"]`);
       if (card) {
         card.scrollIntoView({ behavior: 'smooth', block: 'center' });
         card.classList.add('highlight');
@@ -3577,13 +4317,13 @@
   $('step-search').addEventListener('input', (ev) => {
     state.search = ev.target.value;
     state.stepLimit = STEP_PAGE_SIZE;
-    if (state.data) renderSteps(state.data);
+    if (state.data) renderSteps(state.data, false);
   });
 
   $('btn-sort').addEventListener('click', () => {
     state.newestFirst = !state.newestFirst;
     $('btn-sort').textContent = state.newestFirst ? 'Newest ↓' : 'Oldest ↑';
-    if (state.data) renderSteps(state.data);
+    if (state.data) renderSteps(state.data, false);
   });
 
   $('btn-load-more').addEventListener('click', () => {

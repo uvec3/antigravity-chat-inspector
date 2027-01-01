@@ -8,12 +8,12 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
-import { parseTranscript, summarizeSubagent } from './parser.mjs';
+import { parseTranscript, summarizeSideQuestion, summarizeSubagent } from './parser.mjs';
 import { getRatesStatKey, readRatesFile, resolveRatesPath, writeRatesFile } from './rates.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -404,6 +404,232 @@ function collectSubagentTree(appData, rootConvId, maxDepth = 6, maxNodes = 64) {
   return { etagKeys, nodes };
 }
 
+// ---------------------------------------------------------------------------
+// Side-question (/btw) discovery (strictly read-only inside brain/)
+// ---------------------------------------------------------------------------
+
+const sideQuestionIndexCache = new Map(); // appData -> { dirMtimeMs, lastScanMs, nonSideIds: Set, sideMeta: Map }
+const SIDE_SCAN_MIN_INTERVAL_MS = 4000;
+
+function readFirstLineFast(filePath) {
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(8192);
+    const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+    if (bytesRead <= 0) return '';
+    const chunk = buf.toString('utf-8', 0, bytesRead);
+    const nl = chunk.indexOf('\n');
+    return (nl >= 0 ? chunk.slice(0, nl) : chunk).trim();
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+function getSideQuestionMetaMap(appData) {
+  const brainDir = join(appData, 'brain');
+  let dirMtimeMs = 0;
+  try {
+    const s = statSync(brainDir);
+    if (!s.isDirectory()) return new Map();
+    dirMtimeMs = s.mtimeMs;
+  } catch {
+    return new Map();
+  }
+
+  let cache = sideQuestionIndexCache.get(appData);
+  if (!cache) {
+    cache = { dirMtimeMs: -1, lastScanMs: 0, nonSideIds: new Set(), sideMeta: new Map() };
+    sideQuestionIndexCache.set(appData, cache);
+  }
+
+  const now = Date.now();
+  const shouldRescanDir = cache.dirMtimeMs !== dirMtimeMs || (now - cache.lastScanMs) >= SIDE_SCAN_MIN_INTERVAL_MS;
+
+  if (shouldRescanDir) {
+    cache.dirMtimeMs = dirMtimeMs;
+    cache.lastScanMs = now;
+    const entries = safeReaddir(brainDir);
+    const presentIds = new Set();
+
+    for (const id of entries) {
+      if (!isValidConversationId(id)) continue;
+      presentIds.add(id);
+      if (cache.nonSideIds.has(id)) continue;
+
+      const tPath = brainPath(appData, id, '.system_generated', 'logs', 'transcript.jsonl');
+      if (!tPath || !withinBrain(appData, tPath, true)) continue;
+
+      const sk = statKey(tPath);
+      if (!sk) continue;
+
+      const existing = cache.sideMeta.get(id);
+      if (existing && existing.statKey === sk) continue;
+
+      if (!existing) {
+        const line1 = readFirstLineFast(tPath);
+        if (!line1) continue;
+        let first;
+        try {
+          first = JSON.parse(line1);
+        } catch {
+          continue;
+        }
+        const firstStep = Number.isInteger(first?.step_index) ? first.step_index : 0;
+        const firstType = String(first?.type || '');
+        if (firstStep === 0 || firstType !== 'USER_INPUT') {
+          cache.nonSideIds.add(id);
+          continue;
+        }
+      }
+
+      const { parsed } = readParsedTranscript(appData, tPath);
+      if (!parsed || !parsed.steps || parsed.steps.length === 0) continue;
+      const first = parsed.steps[0];
+      const firstStep = Number.isInteger(first.stepIndex) ? first.stepIndex : 0;
+      if (firstStep <= 0 || first.type !== 'USER_INPUT') {
+        cache.nonSideIds.add(id);
+        cache.sideMeta.delete(id);
+        continue;
+      }
+      const firstMs = Date.parse(first.createdAt || '');
+      if (!Number.isFinite(firstMs)) continue;
+
+      let firstModelCtx = null;
+      for (const st of parsed.steps) {
+        if (st.type === 'PLANNER_RESPONSE' && st.totalContext != null) {
+          firstModelCtx = (st.inputTokens || 0) + (st.cacheReadTokens || 0);
+          break;
+        }
+      }
+
+      cache.sideMeta.set(id, {
+        id,
+        path: tPath,
+        statKey: sk,
+        firstStep,
+        firstMs,
+        firstModelCtx,
+      });
+    }
+
+    // Prune deleted directories from cache.
+    for (const id of cache.sideMeta.keys()) {
+      if (!presentIds.has(id)) cache.sideMeta.delete(id);
+    }
+  } else {
+    // Refresh statKey of already-known side questions (fast O(K) statSync for live /btw streaming).
+    for (const [id, meta] of cache.sideMeta.entries()) {
+      const sk = statKey(meta.path);
+      if (!sk) {
+        cache.sideMeta.delete(id);
+        continue;
+      }
+      if (sk !== meta.statKey) {
+        meta.statKey = sk;
+        if (meta.firstModelCtx == null) {
+          const { parsed } = readParsedTranscript(appData, meta.path);
+          if (parsed?.steps) {
+            for (const st of parsed.steps) {
+              if (st.type === 'PLANNER_RESPONSE' && st.totalContext != null) {
+                meta.firstModelCtx = (st.inputTokens || 0) + (st.cacheReadTokens || 0);
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return cache.sideMeta;
+}
+
+export function matchSideQuestionToParent(mainParsed, sqMeta) {
+  const steps = mainParsed?.steps || [];
+  if (steps.length === 0 || !sqMeta) return false;
+
+  // Side questions themselves are not parents of other side questions.
+  const parentFirstStep = Number.isInteger(steps[0].stepIndex) ? steps[0].stepIndex : 0;
+  if (parentFirstStep > 0) return false;
+
+  const parentFirstMs = Date.parse(steps[0].createdAt || '');
+  if (!Number.isFinite(parentFirstMs) || parentFirstMs > sqMeta.firstMs + 2000) return false;
+
+  let parentLastStep = 0;
+  let prevIdx = -1;
+  let prevMs = -Infinity;
+  let nextAtOrAfterMs = Infinity;
+  let ctxBefore = null;
+
+  for (const st of steps) {
+    const si = st.stepIndex;
+    if (Number.isInteger(si) && si > parentLastStep) parentLastStep = si;
+    const ms = Date.parse(st.createdAt || '');
+    if (!Number.isInteger(si) || !Number.isFinite(ms)) continue;
+
+    if (si <= sqMeta.firstStep - 1 && ms <= sqMeta.firstMs + 2000) {
+      if (si > prevIdx || (si === prevIdx && ms > prevMs)) {
+        prevIdx = si;
+        prevMs = ms;
+      }
+    }
+    if (si >= sqMeta.firstStep && ms < nextAtOrAfterMs) {
+      nextAtOrAfterMs = ms;
+    }
+    if (
+      (st.type === 'PLANNER_RESPONSE' || st.type === 'CHECKPOINT') &&
+      st.totalContext != null &&
+      si <= sqMeta.firstStep &&
+      ms <= sqMeta.firstMs + 2000
+    ) {
+      ctxBefore = st.totalContext;
+    }
+  }
+
+  if (parentLastStep < sqMeta.firstStep - 2) return false;
+  // Parent must have reached at least (forkStep - 2) by the time /btw was sent.
+  if (prevIdx < sqMeta.firstStep - 2) return false;
+
+  const hasLaterStep = Number.isFinite(nextAtOrAfterMs);
+  if (hasLaterStep) {
+    // Parent must not have already passed forkStep more than 10s before /btw was sent.
+    if (nextAtOrAfterMs < sqMeta.firstMs - 10_000) return false;
+  } else {
+    // Idle parent with no subsequent main steps yet: require tight step & recency bracket.
+    if (parentLastStep > sqMeta.firstStep + 1) return false;
+    if (sqMeta.firstMs - prevMs > 86_400_000) return false;
+  }
+
+  // Context snapshot sanity check: /btw inherits parent's context right at the fork point.
+  if (sqMeta.firstModelCtx != null && sqMeta.firstModelCtx > 0 && ctxBefore != null && ctxBefore > 0) {
+    const ratio = sqMeta.firstModelCtx / ctxBefore;
+    if (ratio < 0.72 || ratio > 1.65) return false;
+  }
+
+  return true;
+}
+
+function collectSideQuestions(appData, rootConvId, mainParsed) {
+  const sideMap = getSideQuestionMetaMap(appData);
+  const matched = [];
+  const etagKeys = [];
+
+  for (const sq of sideMap.values()) {
+    if (sq.id === rootConvId) continue;
+    if (!matchSideQuestionToParent(mainParsed, sq)) continue;
+    matched.push(sq);
+    etagKeys.push(`btw:${sq.id}:${sq.statKey}`);
+  }
+
+  matched.sort((a, b) => a.firstStep - b.firstStep || a.firstMs - b.firstMs || a.id.localeCompare(b.id));
+  return { matched, etagKeys };
+}
+
 export function buildInspectSnapshot(convId, clientEtag = '') {
   if (!convId || !isValidConversationId(convId)) {
     return { conversationId: convId || '', exists: false, reason: 'no_conversation' };
@@ -419,18 +645,19 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
     return { conversationId: convId, exists: false, reason: 'no_transcript' };
   }
 
+  const { parsed: mainParsed } = readParsedTranscript(loc.appData, loc.transcriptPath);
+  if (!mainParsed) {
+    return { conversationId: convId, exists: false, reason: 'read_error' };
+  }
+
   const tree = collectSubagentTree(loc.appData, loc.convId);
-  const etagInputs = [`main:${mainStat}`, ...tree.etagKeys];
+  const sideScan = collectSideQuestions(loc.appData, loc.convId, mainParsed);
+  const etagInputs = [`main:${mainStat}`, ...tree.etagKeys, ...sideScan.etagKeys];
 
   const ratesKey = getRatesStatKey();
   const etag = createHash('sha1').update(etagInputs.join('|')).digest('hex').slice(0, 16);
   if (clientEtag && clientEtag === etag) {
     return { conversationId: convId, exists: true, etag, ratesKey, unchanged: true };
-  }
-
-  const { parsed: mainParsed } = readParsedTranscript(loc.appData, loc.transcriptPath);
-  if (!mainParsed) {
-    return { conversationId: convId, exists: false, reason: 'read_error' };
   }
 
   // Preserve DFS pre-order so nested children stay directly beneath their parent.
@@ -444,7 +671,14 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
     });
   });
 
-  // Combined totals (main + recursive subagents)
+  const sideQuestions = sideScan.matched
+    .map((sq) => {
+      const { parsed: sqParsed } = readParsedTranscript(loc.appData, sq.path);
+      return sqParsed ? summarizeSideQuestion(sq.id, sqParsed) : null;
+    })
+    .filter(Boolean);
+
+  // Combined totals (main + recursive subagents + /btw side questions)
   const buildCombined = (mainSum, includeUndone = false) => {
     let combinedNew = mainSum.totalNewInput;
     let combinedCache = mainSum.totalCacheRead;
@@ -463,6 +697,15 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
       combinedErrors += includeUndone ? sub.errorCountAll : sub.errorCount;
       combinedCompactions += includeUndone ? sub.compactionCountAll : sub.compactionCount;
     }
+    for (const btw of sideQuestions) {
+      combinedNew += includeUndone ? btw.totalNewInputAll : btw.totalNewInput;
+      combinedCache += includeUndone ? btw.totalCacheReadAll : btw.totalCacheRead;
+      combinedOut += includeUndone ? btw.totalOutputAll : btw.totalOutput;
+      combinedSteps += includeUndone ? btw.totalStepsAll : btw.totalSteps;
+      combinedTools += includeUndone ? btw.toolCallCountAll : btw.toolCallCount;
+      combinedErrors += includeUndone ? btw.errorCountAll : btw.errorCount;
+      combinedCompactions += includeUndone ? btw.compactionCountAll : btw.compactionCount;
+    }
     const directSubagentCount = subagents.filter((s) => (s.depth || 1) === 1).length;
     const nestedSubagentCount = subagents.length - directSubagentCount;
     const combinedIn = combinedNew + combinedCache;
@@ -479,6 +722,7 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
       subagentCount: subagents.length,
       directSubagentCount,
       nestedSubagentCount,
+      sideQuestionCount: sideQuestions.length,
     };
   };
 
@@ -499,6 +743,7 @@ export function buildInspectSnapshot(convId, clientEtag = '') {
     truncatedEvents: mainParsed.truncatedEvents,
     modelErrors: mainParsed.modelErrors,
     subagents,
+    sideQuestions,
     tools: mainParsed.tools,
     toolsAll: mainParsed.toolsAll,
     failedTools: mainParsed.failedTools,

@@ -23,6 +23,8 @@
   --ci-err-soft: rgba(220, 38, 38, 0.14);
   --ci-sys: #7c3aed;
   --ci-sys-soft: rgba(124, 58, 237, 0.14);
+  --ci-btw: #0891b2;
+  --ci-btw-soft: rgba(8, 145, 178, 0.14);
   --ci-hover: color-mix(in srgb, var(--ci-fg) 5%, transparent);
   --ci-code-bg: color-mix(in srgb, var(--ci-fg) 5%, transparent);
 }
@@ -41,6 +43,8 @@
   --ci-err-soft: rgba(248, 113, 113, 0.18);
   --ci-sys: #c084fc;
   --ci-sys-soft: rgba(192, 132, 252, 0.18);
+  --ci-btw: #22d3ee;
+  --ci-btw-soft: rgba(34, 211, 238, 0.18);
   --ci-hover: color-mix(in srgb, var(--ci-fg) 6%, transparent);
   --ci-code-bg: color-mix(in srgb, var(--ci-fg) 7%, transparent);
 }
@@ -269,6 +273,7 @@ html, body {
 .pill-cp { background: var(--ci-cp-soft); color: var(--ci-cp); border-color: transparent; }
 .pill-err { background: var(--ci-err-soft); color: var(--ci-err); border-color: transparent; }
 .pill-sys { background: var(--ci-sys-soft); color: var(--ci-sys); border-color: transparent; }
+.pill-btw { background: var(--ci-btw-soft); color: var(--ci-btw); border-color: transparent; }
 
 .icon-btn {
   display: inline-flex;
@@ -1424,6 +1429,7 @@ details[open] > .section-summary::before {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  overflow-anchor: none;
 }
 
 .step-item {
@@ -1435,6 +1441,57 @@ details[open] > .section-summary::before {
 
 .step-item.checkpoint {
   border-color: var(--ci-cp);
+}
+
+.step-item.btw {
+  border-color: color-mix(in srgb, var(--ci-btw) 55%, var(--ci-line));
+  border-left: 3px solid var(--ci-btw);
+}
+
+.btw-answer-preview {
+  font-size: 11px;
+  color: var(--ci-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btw-question-box {
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--ci-btw-soft);
+  border: 1px solid color-mix(in srgb, var(--ci-btw) 35%, transparent);
+  color: var(--ci-fg);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.btw-thread-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.btw-turn-card {
+  border: 1px solid var(--ci-line);
+  border-radius: 6px;
+  background: var(--ci-bg);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.btw-section-heading {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ci-fg-2);
+  margin: 4px 0 2px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .step-item.has-error {

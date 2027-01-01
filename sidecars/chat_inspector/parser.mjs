@@ -185,8 +185,12 @@ export function parseTranscript(rawText) {
       for (const p of popped) {
         p.undone = true;
         p.rewindId = rewindId;
-        if (p.step.type === 'PLANNER_RESPONSE') {
-          discardedModelSteps++;
+        const isPlanner = p.step.type === 'PLANNER_RESPONSE';
+        const isPricedCp =
+          p.step.type === 'CHECKPOINT' &&
+          (hasNum(p.step.input_tokens) || hasNum(p.step.cache_read_tokens) || hasNum(p.step.output_tokens));
+        if (isPlanner || isPricedCp) {
+          if (isPlanner) discardedModelSteps++;
           discardedNewInput += numOrZero(p.step.input_tokens);
           discardedCacheRead += numOrZero(p.step.cache_read_tokens);
           discardedOutput += numOrZero(p.step.output_tokens);
@@ -248,7 +252,8 @@ export function parseTranscript(rawText) {
     const type = String(step.type || '');
     const status = String(step.status || '');
     const createdAt = typeof step.created_at === 'string' ? step.created_at : '';
-    const model = typeof step.model === 'string' ? step.model : '';
+    let model = typeof step.model === 'string' ? step.model : '';
+    let modelInferred = false;
     const exitCode = typeof step.exit_code === 'number' && Number.isFinite(step.exit_code)
       ? step.exit_code
       : null;
@@ -325,7 +330,7 @@ export function parseTranscript(rawText) {
 
           let mEntry = acc.modelsMap.get(model);
           if (!mEntry) {
-            mEntry = { model, steps: 0, newInput: 0, cacheRead: 0, output: 0 };
+            mEntry = { model, steps: 0, compactions: 0, newInput: 0, cacheRead: 0, output: 0 };
             acc.modelsMap.set(model, mEntry);
           }
           mEntry.steps++;
@@ -362,6 +367,8 @@ export function parseTranscript(rawText) {
           rewindId,
           createdAt,
           model,
+          modelInferred: false,
+          isCompaction: false,
           inputTokens,
           cacheReadTokens,
           outputTokens,
@@ -408,6 +415,65 @@ export function parseTranscript(rawText) {
         });
       }
     } else if (type === 'CHECKPOINT') {
+      const hasTokenData = hasNum(step.input_tokens) || hasNum(step.cache_read_tokens) || hasNum(step.output_tokens);
+      const refAcc = undone ? accAll : accActive;
+      if (!model) {
+        const inferred = refAcc.prevModel || refAcc.latestModel || '';
+        if (inferred) {
+          model = inferred;
+          modelInferred = true;
+        }
+      }
+
+      if (hasTokenData) {
+        inputTokens = numOrZero(step.input_tokens);
+        cacheReadTokens = numOrZero(step.cache_read_tokens);
+        outputTokens = numOrZero(step.output_tokens);
+        const totalIn = inputTokens + cacheReadTokens;
+        totalContext = totalIn + outputTokens;
+        cacheHitRate = totalIn > 0 ? cacheReadTokens / totalIn : null;
+
+        for (const acc of targets) {
+          acc.totalNewInput += inputTokens;
+          acc.totalCacheRead += cacheReadTokens;
+          acc.totalOutput += outputTokens;
+          acc.currentContext = totalContext;
+          if (totalContext > acc.peakContext) acc.peakContext = totalContext;
+          if (cacheHitRate !== null) acc.latestCacheHitRate = cacheHitRate;
+
+          if (model) {
+            let mEntry = acc.modelsMap.get(model);
+            if (!mEntry) {
+              mEntry = { model, steps: 0, compactions: 0, newInput: 0, cacheRead: 0, output: 0 };
+              acc.modelsMap.set(model, mEntry);
+            }
+            mEntry.steps++;
+            mEntry.compactions = (mEntry.compactions || 0) + 1;
+            mEntry.newInput += inputTokens;
+            mEntry.cacheRead += cacheReadTokens;
+            mEntry.output += outputTokens;
+          }
+        }
+
+        chart.push({
+          lineIndex,
+          stepIndex,
+          undone,
+          rewindId,
+          createdAt,
+          model,
+          modelInferred,
+          isCompaction: true,
+          inputTokens,
+          cacheReadTokens,
+          outputTokens,
+          totalContext,
+          cacheHitRate,
+          toolCount: 0,
+          modelChanged: false,
+        });
+      }
+
       const { text: summaryText, truncated: summaryTruncated } = clipText(step.content || '', MAX_CONTENT_CHARS);
       const cp = {
         lineIndex,
@@ -415,7 +481,14 @@ export function parseTranscript(rawText) {
         undone,
         rewindId,
         createdAt,
-        beforeContext: lastContextAny,
+        model,
+        modelInferred,
+        inputTokens,
+        cacheReadTokens,
+        outputTokens,
+        totalContext,
+        cacheHitRate,
+        beforeContext: lastContextAny || (hasTokenData ? inputTokens + cacheReadTokens : 0),
         afterContext: null,
         afterStepIndex: null,
         savedTokens: null,
@@ -471,6 +544,7 @@ export function parseTranscript(rawText) {
       status,
       createdAt,
       model,
+      modelInferred,
       inputTokens,
       cacheReadTokens,
       outputTokens,
@@ -611,5 +685,88 @@ export function summarizeSubagent(descriptor, parsed, meta = {}) {
     errorCountAll: sAll?.errorCount || 0,
     undoneSteps: s?.undoneSteps || 0,
     lastTimestamp: s?.lastTimestamp || '',
+  };
+}
+
+function cleanUserRequestText(raw) {
+  let s = String(raw || '').trim();
+  const reqMatch = s.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+  if (reqMatch) {
+    s = reqMatch[1].trim();
+  } else {
+    s = s.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '').trim();
+  }
+  return s;
+}
+
+/**
+ * Summarizes a `/btw` side-question trajectory (`CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION`)
+ * parsed from its standalone `brain/<id>/.system_generated/logs/transcript.jsonl`.
+ */
+export function summarizeSideQuestion(convId, parsed) {
+  const s = parsed?.summary || null;
+  const sAll = parsed?.summaryAll || s;
+  const activeSteps = (parsed?.steps || []).filter((st) => !st.undone);
+  const firstStep = activeSteps[0] || parsed?.steps?.[0] || null;
+  const firstUser = activeSteps.find((st) => st.type === 'USER_INPUT') || firstStep;
+
+  // Find the latest substantive model reply (falling back to the last planner step).
+  let finalReplyStep = null;
+  for (let i = activeSteps.length - 1; i >= 0; i--) {
+    const st = activeSteps[i];
+    if (st.type === 'PLANNER_RESPONSE' && (st.content || '').trim()) {
+      finalReplyStep = st;
+      break;
+    }
+  }
+  if (!finalReplyStep) {
+    for (let i = activeSteps.length - 1; i >= 0; i--) {
+      if (activeSteps[i].type === 'PLANNER_RESPONSE') {
+        finalReplyStep = activeSteps[i];
+        break;
+      }
+    }
+  }
+
+  const question = cleanUserRequestText(firstUser?.content || '');
+  const answer = finalReplyStep?.content || '';
+  const isRunning = activeSteps.some((st) => st.status === 'RUNNING');
+  const forkStepIndex = Number.isInteger(firstStep?.stepIndex) ? firstStep.stepIndex : 0;
+
+  return {
+    conversationId: convId,
+    forkStepIndex,
+    createdAt: firstStep?.createdAt || s?.firstTimestamp || '',
+    lastTimestamp: s?.lastTimestamp || firstStep?.createdAt || '',
+    status: isRunning ? 'running' : 'done',
+    question,
+    questionPreview: oneLine(question || 'Side question (/btw)', 140),
+    answer,
+    answerPreview: oneLine(answer || (isRunning ? 'Answering…' : finalReplyStep?.preview || ''), 180),
+    answerTruncated: Boolean(finalReplyStep?.contentTruncated || (finalReplyStep?.truncatedFields || []).length > 0),
+    answerStepIndex: finalReplyStep?.stepIndex ?? null,
+    answerLineIndex: finalReplyStep?.lineIndex ?? null,
+    model: s?.latestModel || '',
+    modelsUsed: s?.modelsUsed || [],
+    modelsUsedAll: sAll?.modelsUsed || [],
+    totalNewInput: s?.totalNewInput || 0,
+    totalCacheRead: s?.totalCacheRead || 0,
+    totalOutput: s?.totalOutput || 0,
+    totalTokensProcessed: s?.totalTokensProcessed || 0,
+    overallCacheHitRate: s ? s.overallCacheHitRate : null,
+    userTurns: s?.userTurns || 0,
+    modelSteps: s?.modelSteps || 0,
+    totalSteps: s?.totalSteps || 0,
+    toolCallCount: s?.toolCallCount || 0,
+    compactionCount: s?.compactionCount || 0,
+    errorCount: s?.errorCount || 0,
+    totalNewInputAll: sAll?.totalNewInput || 0,
+    totalCacheReadAll: sAll?.totalCacheRead || 0,
+    totalOutputAll: sAll?.totalOutput || 0,
+    totalStepsAll: sAll?.totalSteps || 0,
+    toolCallCountAll: sAll?.toolCallCount || 0,
+    compactionCountAll: sAll?.compactionCount || 0,
+    errorCountAll: sAll?.errorCount || 0,
+    steps: activeSteps,
   };
 }
